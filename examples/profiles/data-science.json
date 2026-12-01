@@ -1,0 +1,27 @@
+{
+  "id": "ds-practical-2026",
+  "name": "Data Science Practical - Starter",
+  "version": 1,
+  "checks": [
+    {
+      "id": "python-runtime",
+      "name": "Python Runtime",
+      "required": true,
+      "type": "python_available"
+    },
+    {
+      "id": "available-ram",
+      "name": "Available RAM",
+      "required": true,
+      "type": "minimum_ram_gb",
+      "minimum": 4
+    },
+    {
+      "id": "cpu-count",
+      "name": "Logical CPU Count",
+      "required": false,
+      "type": "minimum_logical_cpus",
+      "minimum": 2
+    }
+  ]
+}

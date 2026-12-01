@@ -1,0 +1,16 @@
+[package]
+name = "benchcheck-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+benchcheck-core = {
+    path = "../benchcheck-core"
+}
+
+anyhow.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+sysinfo.workspace = true
+wait-timeout.workspace = true
