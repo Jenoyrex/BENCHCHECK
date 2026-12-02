@@ -1,7 +1,7 @@
 {
   "id": "ds-practical-2026",
   "name": "Data Science Practical - Starter",
-  "version": 2,
+  "version": 3,
   "checks": [
     {
       "id": "python-runtime",
@@ -30,6 +30,21 @@
       "required": true,
       "type": "python_package_import",
       "package": "pandas"
+    },
+    {
+      "id": "system-disk-space",
+      "name": "System Disk Space",
+      "required": true,
+      "type": "minimum_disk_space_gb",
+      "mount_point": "system",
+      "minimum": 10
+    },
+    {
+      "id": "java-jdk",
+      "name": "Java JDK Compile and Run",
+      "required": false,
+      "type": "java_compile_and_run",
+      "minimum_major": 17
     },
     {
       "id": "available-ram",

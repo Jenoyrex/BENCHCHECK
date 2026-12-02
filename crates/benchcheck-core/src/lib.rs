@@ -46,8 +46,6 @@ fn default_required() -> bool {
     true
 }
 
-// Only explicitly supported Python packages are allowed.
-// Profiles cannot supply arbitrary Python import names.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PythonPackage {
@@ -75,6 +73,15 @@ pub enum CheckKind {
 
     MinimumLogicalCpus {
         minimum: usize,
+    },
+
+    MinimumDiskSpaceGb {
+        mount_point: String,
+        minimum: u64,
+    },
+
+    JavaCompileAndRun {
+        minimum_major: u32,
     },
 }
 
