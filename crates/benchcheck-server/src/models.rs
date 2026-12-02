@@ -256,3 +256,61 @@ mod tests {
         assert!(validate_machine_request(&machine).is_err());
     }
 }
+
+// ==================================================
+// DIAGNOSTIC HISTORY AND RETRIEVAL MODELS
+// ==================================================
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct CheckRunSummaryResponse {
+    pub run_id: String,
+    pub machine_id: String,
+    pub profile_id: String,
+    pub profile_version: i64,
+    pub profile_name: String,
+    pub readiness: String,
+    pub generated_at_unix_seconds: i64,
+    pub received_at_unix_seconds: i64,
+}
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct CheckResultResponse {
+    pub result_id: i64,
+    pub check_id: String,
+    pub check_name: String,
+    pub required: bool,
+    pub status: String,
+    pub expected: String,
+    pub observed: String,
+    pub message: String,
+}
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct MachineReadinessResponse {
+    pub machine_id: String,
+    pub hostname: String,
+    pub operating_system: String,
+    pub readiness: Option<String>,
+    pub latest_run_id: Option<String>,
+    pub latest_profile_name: Option<String>,
+    pub latest_generated_at_unix_seconds: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RunDetailResponse {
+    pub run: CheckRunSummaryResponse,
+    pub results: Vec<CheckResultResponse>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct LabReadinessResponse {
+    pub lab_id: String,
+    pub lab_name: String,
+    pub total_machines: i64,
+    pub ready: i64,
+    pub needs_attention: i64,
+    pub blocked: i64,
+    pub unknown: i64,
+    pub not_yet_checked: i64,
+    pub machines: Vec<MachineReadinessResponse>,
+}

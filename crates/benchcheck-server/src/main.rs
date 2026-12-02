@@ -869,6 +869,264 @@ async fn submit_report(
 }
 
 // ==================================================
+// MACHINE RUN HISTORY
+// GET /api/v1/machines/{machine_id}/runs
+// ==================================================
+
+async fn ensure_machine_exists(state: &AppState, machine_id: &str) -> Result<(), ApiError> {
+    let exists: i64 =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM machines WHERE machine_id = ?)")
+            .bind(machine_id)
+            .fetch_one(&state.pool)
+            .await
+            .map_err(database_error)?;
+
+    if exists == 0 {
+        return Err(ApiError(
+            StatusCode::NOT_FOUND,
+            "Machine not found.".to_string(),
+        ));
+    }
+
+    Ok(())
+}
+
+async fn list_machine_runs(
+    State(state): State<AppState>,
+    Path(machine_id): Path<String>,
+) -> Result<Json<Vec<CheckRunSummaryResponse>>, ApiError> {
+    ensure_machine_exists(&state, &machine_id).await?;
+
+    let runs = sqlx::query_as::<_, CheckRunSummaryResponse>(
+        r#"
+        SELECT
+            cr.run_id,
+            cr.machine_id,
+            cr.profile_id,
+            cr.profile_version,
+            p.name AS profile_name,
+            cr.readiness,
+            cr.generated_at_unix_seconds,
+            cr.received_at_unix_seconds
+        FROM check_runs cr
+        INNER JOIN profiles p
+            ON p.profile_id = cr.profile_id
+           AND p.version = cr.profile_version
+        WHERE cr.machine_id = ?
+        ORDER BY
+            cr.generated_at_unix_seconds DESC,
+            cr.received_at_unix_seconds DESC,
+            cr.run_id DESC
+        LIMIT 100
+        "#,
+    )
+    .bind(&machine_id)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(database_error)?;
+
+    Ok(Json(runs))
+}
+
+// ==================================================
+// GET COMPLETE DIAGNOSTIC RUN
+// GET /api/v1/runs/{run_id}
+// ==================================================
+
+async fn get_run_detail(
+    State(state): State<AppState>,
+    Path(run_id): Path<String>,
+) -> Result<Json<RunDetailResponse>, ApiError> {
+    let run = sqlx::query_as::<_, CheckRunSummaryResponse>(
+        r#"
+        SELECT
+            cr.run_id,
+            cr.machine_id,
+            cr.profile_id,
+            cr.profile_version,
+            p.name AS profile_name,
+            cr.readiness,
+            cr.generated_at_unix_seconds,
+            cr.received_at_unix_seconds
+        FROM check_runs cr
+        INNER JOIN profiles p
+            ON p.profile_id = cr.profile_id
+           AND p.version = cr.profile_version
+        WHERE cr.run_id = ?
+        "#,
+    )
+    .bind(&run_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(database_error)?
+    .ok_or_else(|| {
+        ApiError(
+            StatusCode::NOT_FOUND,
+            "Diagnostic run not found.".to_string(),
+        )
+    })?;
+
+    let results = sqlx::query_as::<_, CheckResultResponse>(
+        r#"
+        SELECT
+            result_id,
+            check_id,
+            check_name,
+            required,
+            status,
+            expected,
+            observed,
+            message
+        FROM check_results
+        WHERE run_id = ?
+        ORDER BY result_id
+        "#,
+    )
+    .bind(&run_id)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(database_error)?;
+
+    Ok(Json(RunDetailResponse { run, results }))
+}
+
+// ==================================================
+// LATEST MACHINE READINESS
+// GET /api/v1/machines/{machine_id}/latest
+// ==================================================
+
+async fn get_machine_latest(
+    State(state): State<AppState>,
+    Path(machine_id): Path<String>,
+) -> Result<Json<MachineReadinessResponse>, ApiError> {
+    let machine = sqlx::query_as::<_, MachineReadinessResponse>(
+        r#"
+        SELECT
+            m.machine_id,
+            m.hostname,
+            m.operating_system,
+            cr.readiness,
+            cr.run_id AS latest_run_id,
+            p.name AS latest_profile_name,
+            cr.generated_at_unix_seconds
+                AS latest_generated_at_unix_seconds
+        FROM machines m
+        LEFT JOIN check_runs cr
+            ON cr.run_id = (
+                SELECT r.run_id
+                FROM check_runs r
+                WHERE r.machine_id = m.machine_id
+                ORDER BY
+                    r.generated_at_unix_seconds DESC,
+                    r.received_at_unix_seconds DESC,
+                    r.run_id DESC
+                LIMIT 1
+            )
+        LEFT JOIN profiles p
+            ON p.profile_id = cr.profile_id
+           AND p.version = cr.profile_version
+        WHERE m.machine_id = ?
+        "#,
+    )
+    .bind(&machine_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(database_error)?
+    .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "Machine not found.".to_string()))?;
+
+    Ok(Json(machine))
+}
+
+// ==================================================
+// LAB READINESS SUMMARY
+// GET /api/v1/labs/{lab_id}/readiness
+// ==================================================
+
+async fn lab_readiness(
+    State(state): State<AppState>,
+    Path(lab_id): Path<String>,
+) -> Result<Json<LabReadinessResponse>, ApiError> {
+    let lab_name: Option<String> = sqlx::query_scalar("SELECT name FROM labs WHERE lab_id = ?")
+        .bind(&lab_id)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(database_error)?;
+
+    let lab_name = lab_name
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "Laboratory not found.".to_string()))?;
+
+    let machines = sqlx::query_as::<_, MachineReadinessResponse>(
+        r#"
+        SELECT
+            m.machine_id,
+            m.hostname,
+            m.operating_system,
+            cr.readiness,
+            cr.run_id AS latest_run_id,
+            p.name AS latest_profile_name,
+            cr.generated_at_unix_seconds
+                AS latest_generated_at_unix_seconds
+        FROM machines m
+        LEFT JOIN check_runs cr
+            ON cr.run_id = (
+                SELECT r.run_id
+                FROM check_runs r
+                WHERE r.machine_id = m.machine_id
+                ORDER BY
+                    r.generated_at_unix_seconds DESC,
+                    r.received_at_unix_seconds DESC,
+                    r.run_id DESC
+                LIMIT 1
+            )
+        LEFT JOIN profiles p
+            ON p.profile_id = cr.profile_id
+           AND p.version = cr.profile_version
+        WHERE m.lab_id = ?
+        ORDER BY m.hostname
+        "#,
+    )
+    .bind(&lab_id)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(database_error)?;
+
+    let total_machines = i64::try_from(machines.len()).map_err(|_| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Machine count out of range.".to_string(),
+        )
+    })?;
+
+    let mut ready = 0_i64;
+    let mut needs_attention = 0_i64;
+    let mut blocked = 0_i64;
+    let mut unknown = 0_i64;
+    let mut not_yet_checked = 0_i64;
+
+    for machine in &machines {
+        match machine.readiness.as_deref() {
+            Some("ready") => ready += 1,
+            Some("needs_attention") => needs_attention += 1,
+            Some("blocked") => blocked += 1,
+            Some("unknown") => unknown += 1,
+            Some(_) => unknown += 1,
+            None => not_yet_checked += 1,
+        }
+    }
+
+    Ok(Json(LabReadinessResponse {
+        lab_id,
+        lab_name,
+        total_machines,
+        ready,
+        needs_attention,
+        blocked,
+        unknown,
+        not_yet_checked,
+        machines,
+    }))
+}
+// ==================================================
 // APPLICATION STARTUP
 // ==================================================
 
@@ -906,6 +1164,13 @@ async fn main() -> Result<()> {
         )
         .route("/api/v1/profiles", get(list_profiles).post(create_profile))
         .route("/api/v1/agents/reports", axum::routing::post(submit_report))
+        .route("/api/v1/machines/{machine_id}/runs", get(list_machine_runs))
+        .route(
+            "/api/v1/machines/{machine_id}/latest",
+            get(get_machine_latest),
+        )
+        .route("/api/v1/runs/{run_id}", get(get_run_detail))
+        .route("/api/v1/labs/{lab_id}/readiness", get(lab_readiness))
         .with_state(state);
 
     println!("      GET  /health");
@@ -919,6 +1184,10 @@ async fn main() -> Result<()> {
     println!("      GET  /api/v1/profiles");
     println!("      POST /api/v1/profiles");
     println!("      POST /api/v1/agents/reports");
+    println!("      GET  /api/v1/machines/{{machine_id}}/runs");
+    println!("      GET  /api/v1/machines/{{machine_id}}/latest");
+    println!("      GET  /api/v1/runs/{{run_id}}");
+    println!("      GET  /api/v1/labs/{{lab_id}}/readiness");
 
     // Remain localhost-only until admin authentication and
     // HTTPS are implemented for network deployment.
