@@ -2,6 +2,7 @@
 members = [
     "crates/benchcheck-core",
     "crates/benchcheck-agent",
+    "crates/benchcheck-server",
 ]
 resolver = "2"
 

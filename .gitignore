@@ -9,3 +9,5 @@
 *.log
 
 .vscode/
+# Local SQLite database
+/data/
