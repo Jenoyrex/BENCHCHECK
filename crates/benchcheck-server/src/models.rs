@@ -1,0 +1,194 @@
+use serde::{Deserialize, Serialize};
+
+// ==================================================
+// LAB MODELS
+// ==================================================
+
+#[derive(Debug, Deserialize)]
+pub struct CreateLabRequest {
+    pub name: String,
+}
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct LabResponse {
+    pub lab_id: String,
+    pub name: String,
+    pub created_at_unix_seconds: i64,
+}
+
+// ==================================================
+// MACHINE MODELS
+// ==================================================
+
+#[derive(Debug, Deserialize)]
+pub struct RegisterMachineRequest {
+    pub lab_id: Option<String>,
+    pub hostname: String,
+    pub operating_system: String,
+    pub architecture: String,
+    pub logical_cpu_count: u32,
+    pub total_memory_bytes: u64,
+}
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct MachineResponse {
+    pub machine_id: String,
+    pub lab_id: Option<String>,
+    pub hostname: String,
+    pub operating_system: String,
+    pub architecture: String,
+    pub logical_cpu_count: i64,
+    pub total_memory_bytes: i64,
+    pub first_seen_unix_seconds: i64,
+    pub last_seen_unix_seconds: i64,
+}
+
+// ==================================================
+// OVERVIEW AND COMMON RESPONSES
+// ==================================================
+
+#[derive(Debug, Serialize)]
+pub struct OverviewResponse {
+    pub labs: i64,
+    pub machines: i64,
+    pub profiles: i64,
+    pub check_runs: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct HealthResponse {
+    pub service: &'static str,
+    pub status: &'static str,
+    pub database: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ErrorResponse {
+    pub error: String,
+}
+
+// ==================================================
+// LAB VALIDATION
+// ==================================================
+
+pub fn validate_lab_name(name: &str) -> Result<String, &'static str> {
+    let normalized = name.trim();
+
+    if normalized.is_empty() {
+        return Err("Laboratory name cannot be empty.");
+    }
+
+    if normalized.chars().count() > 100 {
+        return Err("Laboratory name cannot exceed 100 characters.");
+    }
+
+    Ok(normalized.to_string())
+}
+
+// ==================================================
+// MACHINE VALIDATION
+// ==================================================
+
+pub fn validate_machine_request(request: &RegisterMachineRequest) -> Result<(), &'static str> {
+    if request.hostname.trim().is_empty() {
+        return Err("Hostname cannot be empty.");
+    }
+
+    if request.hostname.chars().count() > 255 {
+        return Err("Hostname is too long.");
+    }
+
+    if request.operating_system.trim().is_empty() || request.operating_system.len() > 64 {
+        return Err("Invalid operating system.");
+    }
+
+    if request.architecture.trim().is_empty() || request.architecture.len() > 64 {
+        return Err("Invalid CPU architecture.");
+    }
+
+    if request.logical_cpu_count == 0 || request.logical_cpu_count > 1024 {
+        return Err("Logical CPU count must be between 1 and 1024.");
+    }
+
+    if request.total_memory_bytes == 0 || request.total_memory_bytes > i64::MAX as u64 {
+        return Err("Invalid total memory value.");
+    }
+
+    if let Some(lab_id) = &request.lab_id {
+        if lab_id.trim().is_empty() || lab_id.len() > 64 {
+            return Err("Invalid laboratory ID.");
+        }
+    }
+
+    Ok(())
+}
+
+// ==================================================
+// UNIT TESTS
+// ==================================================
+
+#[cfg(test)]
+mod tests {
+
+    use super::*;
+
+    fn valid_machine() -> RegisterMachineRequest {
+        RegisterMachineRequest {
+            lab_id: None,
+            hostname: "MICHAEL".to_string(),
+            operating_system: "windows".to_string(),
+            architecture: "x86_64".to_string(),
+            logical_cpu_count: 12,
+            total_memory_bytes: 16_929_980_416,
+        }
+    }
+
+    #[test]
+    fn trims_lab_name() {
+        assert_eq!(
+            validate_lab_name("  Data Science Lab  ").unwrap(),
+            "Data Science Lab"
+        );
+    }
+
+    #[test]
+    fn rejects_empty_lab_name() {
+        assert!(validate_lab_name("   ").is_err());
+    }
+
+    #[test]
+    fn rejects_long_lab_name() {
+        let name = "A".repeat(101);
+
+        assert!(validate_lab_name(&name).is_err());
+    }
+
+    #[test]
+    fn accepts_valid_machine() {
+        assert!(validate_machine_request(&valid_machine()).is_ok());
+    }
+
+    #[test]
+    fn rejects_empty_hostname() {
+        let mut machine = valid_machine();
+        machine.hostname = " ".to_string();
+
+        assert!(validate_machine_request(&machine).is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_cpu_count() {
+        let mut machine = valid_machine();
+        machine.logical_cpu_count = 0;
+
+        assert!(validate_machine_request(&machine).is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_memory() {
+        let mut machine = valid_machine();
+        machine.total_memory_bytes = 0;
+
+        assert!(validate_machine_request(&machine).is_err());
+    }
+}

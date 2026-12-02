@@ -27,3 +27,8 @@ sqlx = {
     default-features = false,
     features = ["runtime-tokio", "sqlite", "derive"]
 }
+
+uuid = {
+    version = "1",
+    features = ["v4"]
+}
