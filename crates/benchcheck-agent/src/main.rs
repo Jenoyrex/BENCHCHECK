@@ -1,4 +1,5 @@
 mod collector;
+mod diagnostics;
 mod runner;
 
 use anyhow::{bail, Context, Result};

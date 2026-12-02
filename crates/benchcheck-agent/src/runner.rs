@@ -1,3 +1,4 @@
+use crate::diagnostics::{check_tcp_connection, query_windows_service_state};
 use benchcheck_core::{
     CheckDefinition, CheckKind, CheckResult, CheckStatus, MachineInfo, Profile, PythonPackage,
 };
@@ -143,6 +144,65 @@ fn run_single_check(check: &CheckDefinition, machine: &MachineInfo) -> CheckResu
         // ------------------------------------------
         // MINIMUM RAM
         // ------------------------------------------
+        CheckKind::TcpConnect {
+            host,
+            port,
+            timeout_seconds,
+        } => {
+            let expected = format!("TCP connection to {}:{}", host, port);
+
+            match check_tcp_connection(host, *port, *timeout_seconds) {
+                Ok(observed) => CheckResult {
+                    id: check.id.clone(),
+                    name: check.name.clone(),
+                    required: check.required,
+                    status: CheckStatus::Pass,
+                    expected,
+                    observed,
+                    message: "TCP endpoint is reachable.".to_string(),
+                },
+
+                Err(error) => failure(
+                    check,
+                    CheckStatus::Fail,
+                    &expected,
+                    "Connection failed",
+                    &error,
+                ),
+            }
+        }
+
+        CheckKind::WindowsServiceRunning { service_name } => {
+            let expected = format!("Windows service {} is running", service_name);
+
+            match query_windows_service_state(service_name) {
+                Ok(state) if state == "RUNNING" => CheckResult {
+                    id: check.id.clone(),
+                    name: check.name.clone(),
+                    required: check.required,
+                    status: CheckStatus::Pass,
+                    expected,
+                    observed: state,
+                    message: format!("Windows service {} is running.", service_name),
+                },
+
+                Ok(state) => failure(
+                    check,
+                    CheckStatus::Fail,
+                    &expected,
+                    &format!("Service state: {}", state),
+                    "Windows service is not running.",
+                ),
+
+                Err(error) => failure(
+                    check,
+                    CheckStatus::Error,
+                    &expected,
+                    "Service state unavailable",
+                    &error,
+                ),
+            }
+        }
         CheckKind::MinimumRamGb { minimum } => {
             let gib = 1024.0 * 1024.0 * 1024.0;
 

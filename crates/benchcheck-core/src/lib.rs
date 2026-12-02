@@ -83,6 +83,16 @@ pub enum CheckKind {
     JavaCompileAndRun {
         minimum_major: u32,
     },
+
+    TcpConnect {
+        host: String,
+        port: u16,
+        timeout_seconds: u64,
+    },
+
+    WindowsServiceRunning {
+        service_name: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

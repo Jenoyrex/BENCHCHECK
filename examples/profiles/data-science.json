@@ -1,7 +1,7 @@
 {
   "id": "ds-practical-2026",
   "name": "Data Science Practical - Starter",
-  "version": 3,
+  "version": 4,
   "checks": [
     {
       "id": "python-runtime",
@@ -45,6 +45,22 @@
       "required": false,
       "type": "java_compile_and_run",
       "minimum_major": 17
+    },
+    {
+      "id": "tcp-connectivity",
+      "name": "Public Endpoint TCP Connectivity",
+      "required": false,
+      "type": "tcp_connect",
+      "host": "example.com",
+      "port": 443,
+      "timeout_seconds": 5
+    },
+    {
+      "id": "dns-client-service",
+      "name": "Windows DNS Client Service",
+      "required": false,
+      "type": "windows_service_running",
+      "service_name": "Dnscache"
     },
     {
       "id": "available-ram",
