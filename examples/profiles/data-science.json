@@ -1,13 +1,35 @@
 {
   "id": "ds-practical-2026",
   "name": "Data Science Practical - Starter",
-  "version": 1,
+  "version": 2,
   "checks": [
     {
       "id": "python-runtime",
       "name": "Python Runtime",
       "required": true,
       "type": "python_available"
+    },
+    {
+      "id": "python-version",
+      "name": "Python Minimum Version",
+      "required": true,
+      "type": "python_minimum_version",
+      "minimum_major": 3,
+      "minimum_minor": 12
+    },
+    {
+      "id": "numpy-import",
+      "name": "NumPy Import",
+      "required": true,
+      "type": "python_package_import",
+      "package": "numpy"
+    },
+    {
+      "id": "pandas-import",
+      "name": "Pandas Import",
+      "required": true,
+      "type": "python_package_import",
+      "package": "pandas"
     },
     {
       "id": "available-ram",

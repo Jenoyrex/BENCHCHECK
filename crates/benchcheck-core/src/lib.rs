@@ -46,12 +46,36 @@ fn default_required() -> bool {
     true
 }
 
+// Only explicitly supported Python packages are allowed.
+// Profiles cannot supply arbitrary Python import names.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PythonPackage {
+    Numpy,
+    Pandas,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum CheckKind {
     PythonAvailable,
-    MinimumRamGb { minimum: u64 },
-    MinimumLogicalCpus { minimum: usize },
+
+    PythonMinimumVersion {
+        minimum_major: u32,
+        minimum_minor: u32,
+    },
+
+    PythonPackageImport {
+        package: PythonPackage,
+    },
+
+    MinimumRamGb {
+        minimum: u64,
+    },
+
+    MinimumLogicalCpus {
+        minimum: usize,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
