@@ -54,7 +54,7 @@ fn run_single_check(check: &CheckDefinition, machine: &MachineInfo) -> CheckResu
                     CheckStatus::Fail,
                     "Python runtime available",
                     "Unavailable",
-                    error,
+                    &error,
                 ),
             }
         }
@@ -100,7 +100,7 @@ fn run_single_check(check: &CheckDefinition, machine: &MachineInfo) -> CheckResu
                     CheckStatus::Fail,
                     &format!("Python {}.{} or later", minimum_major, minimum_minor),
                     "Unavailable",
-                    error,
+                    &error,
                 ),
             }
         }
@@ -238,7 +238,7 @@ fn run_single_check(check: &CheckDefinition, machine: &MachineInfo) -> CheckResu
                 CheckStatus::Error,
                 &format!("{} GiB free on {}", minimum, mount_point),
                 "Could not inspect disk",
-                error,
+                &error,
             ),
         },
 
@@ -267,7 +267,7 @@ fn run_single_check(check: &CheckDefinition, machine: &MachineInfo) -> CheckResu
                     minimum_major
                 ),
                 "Java verification failed",
-                error,
+                &error,
             ),
         },
     }
