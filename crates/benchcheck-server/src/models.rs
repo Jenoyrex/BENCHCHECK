@@ -1,3 +1,4 @@
+use benchcheck_core::Profile;
 use serde::{Deserialize, Serialize};
 
 // ==================================================
@@ -44,7 +45,78 @@ pub struct MachineResponse {
 }
 
 // ==================================================
-// OVERVIEW AND COMMON RESPONSES
+// PROFILE MODELS
+// ==================================================
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct ProfileSummary {
+    pub profile_id: String,
+    pub version: i64,
+    pub name: String,
+    pub created_at_unix_seconds: i64,
+}
+
+pub fn validate_profile(profile: &Profile) -> Result<(), &'static str> {
+    if profile.id.trim() != profile.id || profile.id.is_empty() || profile.id.len() > 64 {
+        return Err("Invalid profile ID.");
+    }
+
+    if profile.name.trim() != profile.name || profile.name.is_empty() || profile.name.len() > 120 {
+        return Err("Invalid profile name.");
+    }
+
+    if profile.version == 0 {
+        return Err("Profile version must be greater than zero.");
+    }
+
+    if profile.checks.is_empty() || profile.checks.len() > 100 {
+        return Err("Profile must contain between 1 and 100 checks.");
+    }
+
+    let mut ids = std::collections::HashSet::new();
+
+    for check in &profile.checks {
+        if check.id.trim() != check.id || check.id.is_empty() || check.id.len() > 128 {
+            return Err("Invalid check ID.");
+        }
+
+        if check.name.trim().is_empty() || check.name.len() > 200 {
+            return Err("Invalid check name.");
+        }
+
+        if !ids.insert(&check.id) {
+            return Err("Duplicate check ID in profile.");
+        }
+    }
+
+    Ok(())
+}
+
+// ==================================================
+// CREDENTIAL RESPONSE
+// ==================================================
+
+#[derive(Debug, Serialize)]
+pub struct CredentialIssuedResponse {
+    pub machine_id: String,
+    pub token: String,
+    pub message: String,
+}
+
+// ==================================================
+// REPORT RESPONSE
+// ==================================================
+
+#[derive(Debug, Serialize)]
+pub struct ReportAcceptedResponse {
+    pub run_id: String,
+    pub machine_id: String,
+    pub readiness: String,
+    pub received_at_unix_seconds: i64,
+}
+
+// ==================================================
+// GENERAL RESPONSES
 // ==================================================
 
 #[derive(Debug, Serialize)]
@@ -90,12 +162,8 @@ pub fn validate_lab_name(name: &str) -> Result<String, &'static str> {
 // ==================================================
 
 pub fn validate_machine_request(request: &RegisterMachineRequest) -> Result<(), &'static str> {
-    if request.hostname.trim().is_empty() {
-        return Err("Hostname cannot be empty.");
-    }
-
-    if request.hostname.chars().count() > 255 {
-        return Err("Hostname is too long.");
+    if request.hostname.trim().is_empty() || request.hostname.len() > 255 {
+        return Err("Invalid hostname.");
     }
 
     if request.operating_system.trim().is_empty() || request.operating_system.len() > 64 {
@@ -159,7 +227,6 @@ mod tests {
     #[test]
     fn rejects_long_lab_name() {
         let name = "A".repeat(101);
-
         assert!(validate_lab_name(&name).is_err());
     }
 
@@ -172,7 +239,6 @@ mod tests {
     fn rejects_empty_hostname() {
         let mut machine = valid_machine();
         machine.hostname = " ".to_string();
-
         assert!(validate_machine_request(&machine).is_err());
     }
 
@@ -180,7 +246,6 @@ mod tests {
     fn rejects_invalid_cpu_count() {
         let mut machine = valid_machine();
         machine.logical_cpu_count = 0;
-
         assert!(validate_machine_request(&machine).is_err());
     }
 
@@ -188,7 +253,6 @@ mod tests {
     fn rejects_invalid_memory() {
         let mut machine = valid_machine();
         machine.total_memory_bytes = 0;
-
         assert!(validate_machine_request(&machine).is_err());
     }
 }

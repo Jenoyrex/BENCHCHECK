@@ -5,24 +5,30 @@ use anyhow::Result;
 
 use axum::{
     extract::{Path, State},
-    http::StatusCode,
+    http::{header::AUTHORIZATION, HeaderMap, StatusCode},
     response::IntoResponse,
     routing::get,
     Json, Router,
 };
 
+use benchcheck_core::{
+    calculate_readiness, CheckStatus, MachineReport, Profile, ReadinessStatus,
+    REPORT_SCHEMA_VERSION,
+};
+
+use models::*;
+
+use serde_json;
+
+use sha2::{Digest, Sha256};
+
 use sqlx::SqlitePool;
 
+use std::collections::HashSet;
 use std::path::PathBuf;
-
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use uuid::Uuid;
-
-use models::{
-    validate_lab_name, validate_machine_request, CreateLabRequest, ErrorResponse, HealthResponse,
-    LabResponse, MachineResponse, OverviewResponse, RegisterMachineRequest,
-};
 
 // ==================================================
 // APPLICATION STATE
@@ -59,7 +65,7 @@ fn database_error(error: sqlx::Error) -> ApiError {
 }
 
 // ==================================================
-// CURRENT UTC TIMESTAMP
+// UNIX TIME
 // ==================================================
 
 fn now_unix_seconds() -> Result<i64, ApiError> {
@@ -76,13 +82,13 @@ fn now_unix_seconds() -> Result<i64, ApiError> {
     i64::try_from(seconds).map_err(|_| {
         ApiError(
             StatusCode::INTERNAL_SERVER_ERROR,
-            "System timestamp is out of range.".to_string(),
+            "Timestamp out of range.".to_string(),
         )
     })
 }
 
 // ==================================================
-// HEALTH ENDPOINT
+// HEALTH
 // GET /health
 // ==================================================
 
@@ -100,7 +106,7 @@ async fn health(State(state): State<AppState>) -> Result<Json<HealthResponse>, A
 }
 
 // ==================================================
-// OVERVIEW ENDPOINT
+// OVERVIEW
 // GET /api/v1/overview
 // ==================================================
 
@@ -134,7 +140,7 @@ async fn overview(State(state): State<AppState>) -> Result<Json<OverviewResponse
 }
 
 // ==================================================
-// CREATE LABORATORY
+// CREATE LAB
 // POST /api/v1/labs
 // ==================================================
 
@@ -146,7 +152,6 @@ async fn create_lab(
         .map_err(|message| ApiError(StatusCode::BAD_REQUEST, message.to_string()))?;
 
     let lab_id = Uuid::new_v4().to_string();
-
     let timestamp = now_unix_seconds()?;
 
     let result = sqlx::query(
@@ -189,17 +194,14 @@ async fn create_lab(
 }
 
 // ==================================================
-// LIST LABORATORIES
+// LIST LABS
 // GET /api/v1/labs
 // ==================================================
 
 async fn list_labs(State(state): State<AppState>) -> Result<Json<Vec<LabResponse>>, ApiError> {
     let labs = sqlx::query_as::<_, LabResponse>(
         r#"
-        SELECT
-            lab_id,
-            name,
-            created_at_unix_seconds
+        SELECT lab_id, name, created_at_unix_seconds
         FROM labs
         ORDER BY name
         "#,
@@ -223,7 +225,6 @@ async fn register_machine(
     validate_machine_request(&request)
         .map_err(|message| ApiError(StatusCode::BAD_REQUEST, message.to_string()))?;
 
-    // Confirm that the requested laboratory exists.
     let lab_id = request.lab_id.as_deref().map(str::trim);
 
     if let Some(lab_id) = lab_id {
@@ -236,13 +237,12 @@ async fn register_machine(
         if exists == 0 {
             return Err(ApiError(
                 StatusCode::NOT_FOUND,
-                "The specified laboratory does not exist.".to_string(),
+                "Laboratory not found.".to_string(),
             ));
         }
     }
 
     let machine_id = Uuid::new_v4().to_string();
-
     let timestamp = now_unix_seconds()?;
 
     let logical_cpu_count = i64::from(request.logical_cpu_count);
@@ -250,14 +250,12 @@ async fn register_machine(
     let total_memory_bytes = i64::try_from(request.total_memory_bytes).map_err(|_| {
         ApiError(
             StatusCode::BAD_REQUEST,
-            "Memory value is outside the supported range.".to_string(),
+            "Memory value out of range.".to_string(),
         )
     })?;
 
     let hostname = request.hostname.trim().to_string();
-
     let operating_system = request.operating_system.trim().to_string();
-
     let architecture = request.architecture.trim().to_string();
 
     sqlx::query(
@@ -307,7 +305,6 @@ async fn register_machine(
 
 // ==================================================
 // LIST MACHINES
-// GET /api/v1/machines
 // ==================================================
 
 async fn list_machines(
@@ -316,15 +313,9 @@ async fn list_machines(
     let machines = sqlx::query_as::<_, MachineResponse>(
         r#"
         SELECT
-            machine_id,
-            lab_id,
-            hostname,
-            operating_system,
-            architecture,
-            logical_cpu_count,
-            total_memory_bytes,
-            first_seen_unix_seconds,
-            last_seen_unix_seconds
+            machine_id, lab_id, hostname, operating_system,
+            architecture, logical_cpu_count, total_memory_bytes,
+            first_seen_unix_seconds, last_seen_unix_seconds
         FROM machines
         ORDER BY hostname
         LIMIT 500
@@ -338,8 +329,7 @@ async fn list_machines(
 }
 
 // ==================================================
-// GET INDIVIDUAL MACHINE
-// GET /api/v1/machines/{machine_id}
+// GET MACHINE
 // ==================================================
 
 async fn get_machine(
@@ -349,15 +339,9 @@ async fn get_machine(
     let machine = sqlx::query_as::<_, MachineResponse>(
         r#"
         SELECT
-            machine_id,
-            lab_id,
-            hostname,
-            operating_system,
-            architecture,
-            logical_cpu_count,
-            total_memory_bytes,
-            first_seen_unix_seconds,
-            last_seen_unix_seconds
+            machine_id, lab_id, hostname, operating_system,
+            architecture, logical_cpu_count, total_memory_bytes,
+            first_seen_unix_seconds, last_seen_unix_seconds
         FROM machines
         WHERE machine_id = ?
         "#,
@@ -367,18 +351,525 @@ async fn get_machine(
     .await
     .map_err(database_error)?;
 
-    match machine {
-        Some(machine) => Ok(Json(machine)),
+    machine
+        .map(Json)
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "Machine not found.".to_string()))
+}
 
-        None => Err(ApiError(
+// ==================================================
+// CREATE / REGISTER READINESS PROFILE
+// POST /api/v1/profiles
+// ==================================================
+
+async fn create_profile(
+    State(state): State<AppState>,
+    Json(profile): Json<Profile>,
+) -> Result<(StatusCode, Json<ProfileSummary>), ApiError> {
+    validate_profile(&profile)
+        .map_err(|message| ApiError(StatusCode::BAD_REQUEST, message.to_string()))?;
+
+    let definition = serde_json::to_string(&profile).map_err(|error| {
+        ApiError(
+            StatusCode::BAD_REQUEST,
+            format!("Profile serialization failed: {}", error),
+        )
+    })?;
+
+    let timestamp = now_unix_seconds()?;
+
+    let result = sqlx::query(
+        r#"
+        INSERT INTO profiles (
+            profile_id,
+            version,
+            name,
+            definition_json,
+            created_at_unix_seconds
+        )
+        VALUES (?, ?, ?, ?, ?)
+        "#,
+    )
+    .bind(&profile.id)
+    .bind(i64::from(profile.version))
+    .bind(&profile.name)
+    .bind(&definition)
+    .bind(timestamp)
+    .execute(&state.pool)
+    .await;
+
+    if let Err(error) = result {
+        if let sqlx::Error::Database(database_error) = &error {
+            if database_error.is_unique_violation() {
+                return Err(ApiError(
+                    StatusCode::CONFLICT,
+                    "This profile ID and version already exist.".to_string(),
+                ));
+            }
+        }
+
+        return Err(database_error(error));
+    }
+
+    Ok((
+        StatusCode::CREATED,
+        Json(ProfileSummary {
+            profile_id: profile.id,
+            version: i64::from(profile.version),
+            name: profile.name,
+            created_at_unix_seconds: timestamp,
+        }),
+    ))
+}
+
+// ==================================================
+// LIST PROFILES
+// GET /api/v1/profiles
+// ==================================================
+
+async fn list_profiles(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<ProfileSummary>>, ApiError> {
+    let profiles = sqlx::query_as::<_, ProfileSummary>(
+        r#"
+        SELECT
+            profile_id,
+            version,
+            name,
+            created_at_unix_seconds
+        FROM profiles
+        ORDER BY profile_id, version DESC
+        "#,
+    )
+    .fetch_all(&state.pool)
+    .await
+    .map_err(database_error)?;
+
+    Ok(Json(profiles))
+}
+
+// ==================================================
+// ISSUE MACHINE CREDENTIAL
+// POST /api/v1/machines/{id}/credentials
+// ==================================================
+
+async fn issue_credential(
+    State(state): State<AppState>,
+    Path(machine_id): Path<String>,
+) -> Result<(StatusCode, Json<CredentialIssuedResponse>), ApiError> {
+    let exists: i64 =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM machines WHERE machine_id = ?)")
+            .bind(&machine_id)
+            .fetch_one(&state.pool)
+            .await
+            .map_err(database_error)?;
+
+    if exists == 0 {
+        return Err(ApiError(
             StatusCode::NOT_FOUND,
             "Machine not found.".to_string(),
-        )),
+        ));
+    }
+
+    let timestamp = now_unix_seconds()?;
+
+    // Two independent UUID v4 values form a 64-character
+    // high-entropy bearer token.
+    let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+
+    // Store only a SHA-256 digest, never the raw token.
+    let token_hash = Sha256::digest(token.as_bytes()).to_vec();
+
+    let credential_id = Uuid::new_v4().to_string();
+
+    let mut transaction = state.pool.begin().await.map_err(database_error)?;
+
+    // Reissuing a credential revokes previous credentials
+    // for this machine.
+    sqlx::query(
+        r#"
+        UPDATE agent_credentials
+        SET revoked_at_unix_seconds = ?
+        WHERE machine_id = ?
+          AND revoked_at_unix_seconds IS NULL
+        "#,
+    )
+    .bind(timestamp)
+    .bind(&machine_id)
+    .execute(&mut *transaction)
+    .await
+    .map_err(database_error)?;
+
+    sqlx::query(
+        r#"
+        INSERT INTO agent_credentials (
+            credential_id,
+            machine_id,
+            token_hash,
+            created_at_unix_seconds,
+            expires_at_unix_seconds,
+            revoked_at_unix_seconds
+        )
+        VALUES (?, ?, ?, ?, NULL, NULL)
+        "#,
+    )
+    .bind(&credential_id)
+    .bind(&machine_id)
+    .bind(&token_hash)
+    .bind(timestamp)
+    .execute(&mut *transaction)
+    .await
+    .map_err(database_error)?;
+
+    transaction.commit().await.map_err(database_error)?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(CredentialIssuedResponse {
+            machine_id,
+            token,
+            message: "Save this credential securely. It will not be displayed again.".to_string(),
+        }),
+    ))
+}
+
+// ==================================================
+// AUTHENTICATE AGENT
+// ==================================================
+
+async fn authenticate_agent(pool: &SqlitePool, headers: &HeaderMap) -> Result<String, ApiError> {
+    let authorization = headers
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .ok_or_else(|| {
+            ApiError(
+                StatusCode::UNAUTHORIZED,
+                "Missing or invalid Bearer token.".to_string(),
+            )
+        })?;
+
+    if authorization.len() != 64 || !authorization.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(ApiError(
+            StatusCode::UNAUTHORIZED,
+            "Invalid agent credential.".to_string(),
+        ));
+    }
+
+    let token_hash = Sha256::digest(authorization.as_bytes()).to_vec();
+
+    let timestamp = now_unix_seconds()?;
+
+    let machine_id: Option<String> = sqlx::query_scalar(
+        r#"
+        SELECT machine_id
+        FROM agent_credentials
+        WHERE token_hash = ?
+          AND revoked_at_unix_seconds IS NULL
+          AND (
+              expires_at_unix_seconds IS NULL
+              OR expires_at_unix_seconds > ?
+          )
+        "#,
+    )
+    .bind(token_hash)
+    .bind(timestamp)
+    .fetch_optional(pool)
+    .await
+    .map_err(database_error)?;
+
+    machine_id.ok_or_else(|| {
+        ApiError(
+            StatusCode::UNAUTHORIZED,
+            "Agent credential is invalid, expired or revoked.".to_string(),
+        )
+    })
+}
+
+// ==================================================
+// REPORT VALIDATION
+// ==================================================
+
+fn validate_report(report: &MachineReport, profile: &Profile, now: i64) -> Result<(), ApiError> {
+    let bad_request = |message: &str| ApiError(StatusCode::BAD_REQUEST, message.to_string());
+
+    if report.schema_version != REPORT_SCHEMA_VERSION {
+        return Err(bad_request("Unsupported report schema version."));
+    }
+
+    if report.profile_id != profile.id
+        || report.profile_version != profile.version
+        || report.profile_name != profile.name
+    {
+        return Err(bad_request(
+            "Report profile identity does not match the registered profile.",
+        ));
+    }
+
+    if report.machine.hostname.trim().is_empty()
+        || report.machine.hostname.len() > 255
+        || report.machine.operating_system.is_empty()
+        || report.machine.operating_system.len() > 64
+        || report.machine.architecture.is_empty()
+        || report.machine.architecture.len() > 64
+    {
+        return Err(bad_request("Invalid machine information."));
+    }
+
+    if report.machine.logical_cpu_count == 0
+        || report.machine.logical_cpu_count > 1024
+        || report.machine.total_memory_bytes == 0
+        || report.machine.total_memory_bytes > i64::MAX as u64
+    {
+        return Err(bad_request("Invalid machine hardware values."));
+    }
+
+    if report.generated_at_unix_seconds == 0
+        || report.generated_at_unix_seconds > (now as u64).saturating_add(600)
+        || report.generated_at_unix_seconds > i64::MAX as u64
+    {
+        return Err(bad_request("Invalid report generation timestamp."));
+    }
+
+    if report.results.len() != profile.checks.len() {
+        return Err(bad_request(
+            "Report must contain exactly the checks defined by its profile.",
+        ));
+    }
+
+    let mut received_ids = HashSet::new();
+
+    for result in &report.results {
+        if result.id.is_empty()
+            || result.id.len() > 128
+            || result.name.is_empty()
+            || result.name.len() > 200
+            || result.expected.len() > 4096
+            || result.observed.len() > 4096
+            || result.message.len() > 4096
+        {
+            return Err(bad_request("A diagnostic result contains invalid fields."));
+        }
+
+        if !received_ids.insert(result.id.as_str()) {
+            return Err(bad_request("Duplicate diagnostic result ID."));
+        }
+
+        let definition = profile
+            .checks
+            .iter()
+            .find(|check| check.id == result.id)
+            .ok_or_else(|| bad_request("Unknown check ID in report."))?;
+
+        if result.name != definition.name || result.required != definition.required {
+            return Err(bad_request(
+                "Diagnostic result metadata does not match the profile.",
+            ));
+        }
+    }
+
+    // Prevent inconsistent overall readiness values.
+    let calculated = calculate_readiness(&report.results);
+
+    if calculated != report.readiness {
+        return Err(bad_request(
+            "Reported readiness does not match individual results.",
+        ));
+    }
+
+    Ok(())
+}
+
+// ==================================================
+// READINESS STATUS CONVERSION
+// ==================================================
+
+fn readiness_to_string(readiness: ReadinessStatus) -> &'static str {
+    match readiness {
+        ReadinessStatus::Ready => "ready",
+        ReadinessStatus::NeedsAttention => "needs_attention",
+        ReadinessStatus::Blocked => "blocked",
+        ReadinessStatus::Unknown => "unknown",
+    }
+}
+
+fn check_status_to_string(status: CheckStatus) -> &'static str {
+    match status {
+        CheckStatus::Pass => "pass",
+        CheckStatus::Warn => "warn",
+        CheckStatus::Fail => "fail",
+        CheckStatus::Error => "error",
     }
 }
 
 // ==================================================
-// SERVER ENTRY POINT
+// RECEIVE DIAGNOSTIC REPORT
+// POST /api/v1/agents/reports
+// ==================================================
+
+async fn submit_report(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(report): Json<MachineReport>,
+) -> Result<(StatusCode, Json<ReportAcceptedResponse>), ApiError> {
+    // Authentication identifies the machine.
+    let machine_id = authenticate_agent(&state.pool, &headers).await?;
+
+    let timestamp = now_unix_seconds()?;
+
+    // Resolve the exact profile version used by the agent.
+    let definition_json: Option<String> = sqlx::query_scalar(
+        r#"
+        SELECT definition_json
+        FROM profiles
+        WHERE profile_id = ? AND version = ?
+        "#,
+    )
+    .bind(&report.profile_id)
+    .bind(i64::from(report.profile_version))
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(database_error)?;
+
+    let definition_json = definition_json.ok_or_else(|| {
+        ApiError(
+            StatusCode::NOT_FOUND,
+            "The report's readiness profile is not registered.".to_string(),
+        )
+    })?;
+
+    let profile: Profile = serde_json::from_str(&definition_json).map_err(|error| {
+        eprintln!("[profile] Stored profile is invalid: {}", error);
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Stored profile could not be read.".to_string(),
+        )
+    })?;
+
+    // Check the report against the registered profile.
+    validate_report(&report, &profile, timestamp)?;
+
+    let run_id = Uuid::new_v4().to_string();
+
+    let generated_at = i64::try_from(report.generated_at_unix_seconds).map_err(|_| {
+        ApiError(
+            StatusCode::BAD_REQUEST,
+            "Invalid report timestamp.".to_string(),
+        )
+    })?;
+
+    let logical_cpu_count = report.machine.logical_cpu_count as i64;
+
+    let total_memory_bytes = report.machine.total_memory_bytes as i64;
+
+    let mut transaction = state.pool.begin().await.map_err(database_error)?;
+
+    // Update the machine inventory using the authenticated identity.
+    let update = sqlx::query(
+        r#"
+        UPDATE machines
+        SET
+            hostname = ?,
+            operating_system = ?,
+            architecture = ?,
+            logical_cpu_count = ?,
+            total_memory_bytes = ?,
+            last_seen_unix_seconds =
+                MAX(last_seen_unix_seconds, ?)
+        WHERE machine_id = ?
+        "#,
+    )
+    .bind(&report.machine.hostname)
+    .bind(&report.machine.operating_system)
+    .bind(&report.machine.architecture)
+    .bind(logical_cpu_count)
+    .bind(total_memory_bytes)
+    .bind(timestamp)
+    .bind(&machine_id)
+    .execute(&mut *transaction)
+    .await
+    .map_err(database_error)?;
+
+    if update.rows_affected() != 1 {
+        return Err(ApiError(
+            StatusCode::NOT_FOUND,
+            "Registered machine no longer exists.".to_string(),
+        ));
+    }
+
+    // Insert the verification run.
+    sqlx::query(
+        r#"
+        INSERT INTO check_runs (
+            run_id,
+            machine_id,
+            profile_id,
+            profile_version,
+            readiness,
+            generated_at_unix_seconds,
+            received_at_unix_seconds
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        "#,
+    )
+    .bind(&run_id)
+    .bind(&machine_id)
+    .bind(&report.profile_id)
+    .bind(i64::from(report.profile_version))
+    .bind(readiness_to_string(report.readiness))
+    .bind(generated_at)
+    .bind(timestamp)
+    .execute(&mut *transaction)
+    .await
+    .map_err(database_error)?;
+
+    // Insert every individual diagnostic result.
+    for result in &report.results {
+        let required = if result.required { 1_i64 } else { 0_i64 };
+
+        sqlx::query(
+            r#"
+            INSERT INTO check_results (
+                run_id,
+                check_id,
+                check_name,
+                required,
+                status,
+                expected,
+                observed,
+                message
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            "#,
+        )
+        .bind(&run_id)
+        .bind(&result.id)
+        .bind(&result.name)
+        .bind(required)
+        .bind(check_status_to_string(result.status))
+        .bind(&result.expected)
+        .bind(&result.observed)
+        .bind(&result.message)
+        .execute(&mut *transaction)
+        .await
+        .map_err(database_error)?;
+    }
+
+    // Commit the machine update, run and all results atomically.
+    transaction.commit().await.map_err(database_error)?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(ReportAcceptedResponse {
+            run_id,
+            machine_id,
+            readiness: readiness_to_string(report.readiness).to_string(),
+            received_at_unix_seconds: timestamp,
+        }),
+    ))
+}
+
+// ==================================================
+// APPLICATION STARTUP
 // ==================================================
 
 #[tokio::main]
@@ -409,6 +900,12 @@ async fn main() -> Result<()> {
             get(list_machines).post(register_machine),
         )
         .route("/api/v1/machines/{machine_id}", get(get_machine))
+        .route(
+            "/api/v1/machines/{machine_id}/credentials",
+            axum::routing::post(issue_credential),
+        )
+        .route("/api/v1/profiles", get(list_profiles).post(create_profile))
+        .route("/api/v1/agents/reports", axum::routing::post(submit_report))
         .with_state(state);
 
     println!("      GET  /health");
@@ -418,8 +915,13 @@ async fn main() -> Result<()> {
     println!("      GET  /api/v1/machines");
     println!("      POST /api/v1/machines");
     println!("      GET  /api/v1/machines/{{machine_id}}");
+    println!("      POST /api/v1/machines/{{machine_id}}/credentials");
+    println!("      GET  /api/v1/profiles");
+    println!("      POST /api/v1/profiles");
+    println!("      POST /api/v1/agents/reports");
 
-    // Keep development server bound to localhost.
+    // Remain localhost-only until admin authentication and
+    // HTTPS are implemented for network deployment.
     let address = "127.0.0.1:8080";
 
     println!("\n[3/4] Starting HTTP listener...");
