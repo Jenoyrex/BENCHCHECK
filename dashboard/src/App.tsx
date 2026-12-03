@@ -1151,6 +1151,8 @@ function RunComparison({ runs }: { runs: RunSummary[] }) {
   useEffect(() => {
     if (!latestId || !previousId || !comparisonKey) return
 
+    const requestKey = comparisonKey
+
     const controller = new AbortController()
 
     async function loadComparison() {
@@ -1168,7 +1170,7 @@ function RunComparison({ runs }: { runs: RunSummary[] }) {
 
         if (!controller.signal.aborted) {
           setState({
-            key: comparisonKey,
+            key: requestKey,
             kind: 'loaded',
             current,
             previous,
@@ -1177,7 +1179,7 @@ function RunComparison({ runs }: { runs: RunSummary[] }) {
       } catch (cause) {
         if (!controller.signal.aborted) {
           setState({
-            key: comparisonKey,
+            key: requestKey,
             kind: 'error',
             error: cause instanceof Error
               ? cause.message
