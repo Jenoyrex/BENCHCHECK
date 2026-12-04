@@ -8,13 +8,11 @@ import {
 import type { LucideIcon } from 'lucide-react'
 
 import {
-  Activity,
   AlertTriangle,
   ArrowRight,
   Building2,
   CheckCircle2,
   ChevronRight,
-  CircleHelp,
   Cpu,
   HardDrive,
   History,
@@ -25,23 +23,8 @@ import {
   Search,
   ShieldCheck,
   X,
-  Wifi,
-  WifiOff,
   Layers3,
 } from 'lucide-react'
-
-import {
-  Bar,
-  BarChart,
-  CartesianGrid,
-  Cell,
-  Pie,
-  PieChart,
-  ResponsiveContainer,
-  Tooltip,
-  XAxis,
-  YAxis,
-} from 'recharts'
 
 // ==================================================
 // TYPES
@@ -163,7 +146,9 @@ async function api<T>(
     method: 'GET',
     headers: {
       Accept: 'application/json',
+      'X-Benchcheck-Request': '1',
     },
+    credentials: 'same-origin',
     signal,
   })
 
@@ -272,12 +257,7 @@ function formatBytes(value: number): string {
   return `${gib.toFixed(gib >= 100 ? 0 : 1)} GB`
 }
 
-function formatShortDate(value: Date): string {
-  return new Intl.DateTimeFormat('en-IN', {
-    day: '2-digit',
-    month: 'short',
-  }).format(value)
-}
+
 
 function machineStatus(machine: MachineRow): string {
   if (machine.readiness) return machine.readiness
@@ -391,35 +371,6 @@ function SectionHeading({
   )
 }
 
-function MetricCard({
-  label,
-  value,
-  caption,
-  icon: Icon,
-  iconClass,
-}: {
-  label: string
-  value: string | number
-  caption: string
-  icon: LucideIcon
-  iconClass: string
-}) {
-  return (
-    <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm shadow-slate-200/40">
-      <div className="flex items-center justify-between">
-        <p className="text-sm font-medium text-slate-500">{label}</p>
-        <div className={`flex h-10 w-10 items-center justify-center rounded-lg ${iconClass}`}>
-          <Icon size={19} />
-        </div>
-      </div>
-      <p className="mt-3 text-3xl font-bold tracking-tight text-slate-900">
-        {value}
-      </p>
-      <p className="mt-1 text-xs text-slate-500">{caption}</p>
-    </div>
-  )
-}
-
 function EmptyState({
   icon: Icon,
   title,
@@ -431,15 +382,18 @@ function EmptyState({
 }) {
   return (
     <div className="flex flex-col items-center justify-center px-6 py-12 text-center">
-      <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-xl bg-slate-100 text-slate-400">
-        <Icon size={22} />
+      <div className="flex h-10 w-10 items-center justify-center border border-[#d7d9d0] bg-[#f4f3ed] text-[#728273]">
+        <Icon size={19} strokeWidth={1.7} />
       </div>
-      <p className="font-semibold text-slate-700">{title}</p>
-      <p className="mt-1 max-w-sm text-sm text-slate-500">{description}</p>
+      <h3 className="mt-4 text-[13px] font-semibold text-[#39453d]">
+        {title}
+      </h3>
+      <p className="mt-1 max-w-sm text-[11px] leading-5 text-[#899087]">
+        {description}
+      </p>
     </div>
   )
 }
-
 function HealthIndicator({
   health,
 }: {
@@ -449,19 +403,14 @@ function HealthIndicator({
     && health?.database === 'connected'
 
   return (
-    <span className={`inline-flex items-center gap-2 rounded-full px-3 py-1.5 text-xs font-semibold ${
-      connected
-        ? 'bg-emerald-50 text-emerald-700'
-        : 'bg-rose-50 text-rose-700'
-    }`}>
-      {connected ? <Wifi size={14} /> : <WifiOff size={14} />}
-      {connected ? 'API connected' : 'API unavailable'}
+    <span className="inline-flex items-center gap-2 text-[10px] font-semibold uppercase tracking-[0.08em] text-[#657267]">
+      <span className={`h-2 w-2 rounded-full ${connected ? 'bg-[#438366]' : 'bg-[#b34b42]'}`} />
+      {connected ? 'Central connected' : 'Central unavailable'}
     </span>
   )
 }
 
-// ==================================================
-// MACHINE TABLE
+
 // ==================================================
 
 function MachineTable({
@@ -626,66 +575,15 @@ function OverviewPage({
   onSelectMachine: (id: string) => void
 }) {
   const counts = useMemo(() => ({
-    ready: machines.filter((m) => m.readiness === 'ready').length,
-    attention: machines.filter((m) => m.readiness === 'needs_attention').length,
-    blocked: machines.filter((m) => m.readiness === 'blocked').length,
-    unknown: machines.filter((m) => m.readiness === 'unknown').length,
-    notChecked: machines.filter((m) => m.lab_id !== null && !m.readiness).length,
-    unassigned: machines.filter((m) => m.lab_id === null).length,
+    ready: machines.filter((machine) => machine.readiness === 'ready').length,
+    attention: machines.filter((machine) => machine.readiness === 'needs_attention').length,
+    blocked: machines.filter((machine) => machine.readiness === 'blocked').length,
+    unknown: machines.filter((machine) => machine.readiness === 'unknown').length,
+    notChecked: machines.filter(
+      (machine) => machine.lab_id !== null && !machine.readiness,
+    ).length,
+    unassigned: machines.filter((machine) => machine.lab_id === null).length,
   }), [machines])
-
-  const readinessData = [
-    { name: 'Ready', value: counts.ready, color: '#10b981' },
-    { name: 'Needs attention', value: counts.attention, color: '#f59e0b' },
-    { name: 'Blocked', value: counts.blocked, color: '#f43f5e' },
-    { name: 'Unknown', value: counts.unknown, color: '#94a3b8' },
-    { name: 'Not checked', value: counts.notChecked, color: '#cbd5e1' },
-    { name: 'Unassigned', value: counts.unassigned, color: '#8b5cf6' },
-  ].filter((item) => item.value > 0)
-
-  const activityData = useMemo(() => {
-    if (referenceNow === null) return []
-
-    const now = new Date(referenceNow)
-    const days: { date: Date; key: string; machines: number }[] = []
-
-    for (let offset = 6; offset >= 0; offset -= 1) {
-      const date = new Date(now)
-      date.setHours(0, 0, 0, 0)
-      date.setDate(date.getDate() - offset)
-
-      const key = [
-        date.getFullYear(),
-        date.getMonth(),
-        date.getDate(),
-      ].join('-')
-
-      const machinesOnDate = machines.filter((machine) => {
-        const timestamp = machine.latest_generated_at_unix_seconds
-        if (!timestamp) return false
-
-        const generated = new Date(timestamp * 1000)
-        const generatedKey = [
-          generated.getFullYear(),
-          generated.getMonth(),
-          generated.getDate(),
-        ].join('-')
-
-        return generatedKey === key
-      }).length
-
-      days.push({
-        date,
-        key,
-        machines: machinesOnDate,
-      })
-    }
-
-    return days.map((item) => ({
-      date: formatShortDate(item.date),
-      machines: item.machines,
-    }))
-  }, [machines, referenceNow])
 
   const recentMachines = useMemo(
     () => [...machines].sort(
@@ -696,237 +594,356 @@ function OverviewPage({
     [machines],
   )
 
+  const latestMachine = recentMachines.find(
+    (machine) => machine.latest_generated_at_unix_seconds != null,
+  )
+
+  const latestTimestamp = latestMachine?.latest_generated_at_unix_seconds
+  const latestVerified = latestTimestamp
+    ? new Date(latestTimestamp * 1000).toLocaleString('en-IN', {
+        day: '2-digit',
+        month: 'short',
+        year: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+      })
+    : 'No verification recorded'
+
+  const snapshotDate = referenceNow
+    ? new Date(referenceNow).toLocaleString('en-IN', {
+        day: '2-digit',
+        month: 'short',
+        year: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+      })
+    : 'Waiting for data'
+
+  const checkedCount = machines.filter(
+    (machine) => machine.readiness !== null,
+  ).length
+
+  const readyPercentage = machines.length > 0
+    ? Math.round((counts.ready / machines.length) * 100)
+    : 0
+
+  const statusItems = [
+    {
+      label: 'Ready',
+      value: counts.ready,
+      note: 'Required checks passed',
+      marker: 'bg-[#32745b]',
+      valueClass: 'text-[#245f49]',
+    },
+    {
+      label: 'Needs attention',
+      value: counts.attention,
+      note: 'Review recommended',
+      marker: 'bg-[#b47b34]',
+      valueClass: 'text-[#946126]',
+    },
+    {
+      label: 'Blocked',
+      value: counts.blocked,
+      note: 'Required checks failed',
+      marker: 'bg-[#b34b42]',
+      valueClass: 'text-[#a13f38]',
+    },
+    {
+      label: 'Unknown',
+      value: counts.unknown,
+      note: 'Evidence inconclusive',
+      marker: 'bg-[#77828a]',
+      valueClass: 'text-[#53616a]',
+    },
+    {
+      label: 'Not checked',
+      value: counts.notChecked,
+      note: 'No recorded verification',
+      marker: 'bg-[#a3a49a]',
+      valueClass: 'text-[#62675f]',
+    },
+    {
+      label: 'Unassigned',
+      value: counts.unassigned,
+      note: 'No lab assigned',
+      marker: 'bg-[#647f80]',
+      valueClass: 'text-[#496767]',
+    },
+  ]
+
   return (
-    <div className="space-y-6">
-      <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-        <MetricCard
-          label="Laboratories"
-          value={overview?.labs ?? '—'}
-          caption="Registered laboratories"
-          icon={Building2}
-          iconClass="bg-indigo-50 text-indigo-600"
-        />
-        <MetricCard
-          label="Workstations"
-          value={overview?.machines ?? '—'}
-          caption="Registered computers"
-          icon={Monitor}
-          iconClass="bg-sky-50 text-sky-600"
-        />
-        <MetricCard
-          label="Readiness profiles"
-          value={overview?.profiles ?? '—'}
-          caption="Available diagnostic profiles"
-          icon={Layers3}
-          iconClass="bg-violet-50 text-violet-600"
-        />
-        <MetricCard
-          label="Diagnostic runs"
-          value={overview?.check_runs ?? '—'}
-          caption="Reports stored centrally"
-          icon={Activity}
-          iconClass="bg-emerald-50 text-emerald-600"
-        />
-      </div>
-
-      <div className="grid gap-5 xl:grid-cols-[1.1fr_1.9fr]">
-        <section className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm shadow-slate-200/40">
-          <div className="mb-2">
-            <h2 className="font-semibold text-slate-900">Readiness distribution</h2>
-            <p className="mt-1 text-xs text-slate-500">
-              Latest recorded status of assigned workstations
-            </p>
-          </div>
-
-          {readinessData.length > 0 ? (
-            <>
-              <div className="relative h-[220px]">
-                <ResponsiveContainer width="100%" height="100%">
-                  <PieChart>
-                    <Pie
-                      data={readinessData}
-                      dataKey="value"
-                      nameKey="name"
-                      innerRadius={62}
-                      outerRadius={88}
-                      paddingAngle={3}
-                      stroke="none"
-                    >
-                      {readinessData.map((item) => (
-                        <Cell key={item.name} fill={item.color} />
-                      ))}
-                    </Pie>
-                    <Tooltip
-                      contentStyle={{
-                        borderRadius: 10,
-                        border: '1px solid #e2e8f0',
-                        fontSize: 12,
-                      }}
-                    />
-                  </PieChart>
-                </ResponsiveContainer>
-                <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center">
-                  <span className="text-3xl font-bold text-slate-900">
-                    {machines.length}
-                  </span>
-                  <span className="text-xs text-slate-500">Workstations</span>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-2 gap-x-4 gap-y-2">
-                {readinessData.map((item) => (
-                  <div key={item.name} className="flex items-center justify-between gap-2">
-                    <span className="flex items-center gap-2 text-xs text-slate-600">
-                      <span className="h-2 w-2 rounded-full" style={{ backgroundColor: item.color }} />
-                      {item.name}
-                    </span>
-                    <span className="text-xs font-semibold text-slate-800">{item.value}</span>
-                  </div>
-                ))}
-              </div>
-            </>
-          ) : (
-            <EmptyState
-              icon={CircleHelp}
-              title="No readiness data yet"
-              description="Workstations will appear here after they are assigned to a laboratory."
-            />
-          )}
-        </section>
-
-        <section className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm shadow-slate-200/40">
-          <div className="mb-4">
-            <h2 className="font-semibold text-slate-900">Latest verification dates</h2>
-            <p className="mt-1 text-xs text-slate-500">
-              Workstations grouped by the date of their latest recorded check
-            </p>
-          </div>
-          <div className="h-[250px]">
-            <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={activityData} margin={{ top: 10, right: 8, left: -18, bottom: 0 }}>
-                <CartesianGrid stroke="#eef1f6" strokeDasharray="3 3" vertical={false} />
-                <XAxis
-                  dataKey="date"
-                  tick={{ fill: '#94a3b8', fontSize: 11 }}
-                  axisLine={false}
-                  tickLine={false}
-                />
-                <YAxis
-                  allowDecimals={false}
-                  tick={{ fill: '#94a3b8', fontSize: 11 }}
-                  axisLine={false}
-                  tickLine={false}
-                />
-                <Tooltip
-                  cursor={{ fill: '#f8fafc' }}
-                  contentStyle={{
-                    borderRadius: 10,
-                    border: '1px solid #e2e8f0',
-                    fontSize: 12,
-                  }}
-                />
-                <Bar
-                  dataKey="machines"
-                  name="Latest checks"
-                  fill="#536fe8"
-                  radius={[5, 5, 0, 0]}
-                  maxBarSize={38}
-                />
-              </BarChart>
-            </ResponsiveContainer>
-          </div>
-          <p className="mt-1 text-[11px] text-slate-400">
-            This chart counts each workstation's latest run, not every historical run.
+    <div className="space-y-8">
+      <section className="flex flex-col justify-between gap-5 border-b border-[#d7d9d0] pb-6 sm:flex-row sm:items-end">
+        <div>
+          <p className="text-[10px] font-bold uppercase tracking-[0.2em] text-[#6d8066]">
+            Operations / Readiness
           </p>
-        </section>
-      </div>
-
-      <section className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm shadow-slate-200/40">
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 px-5 py-4">
-          <div>
-            <h2 className="font-semibold text-slate-900">Workstation readiness</h2>
-            <p className="mt-1 text-xs text-slate-500">
-              Latest available verification for registered computers
-            </p>
-          </div>
-          <span className="rounded-lg bg-slate-100 px-2.5 py-1.5 text-xs font-medium text-slate-600">
-            {machines.length} total
-          </span>
+          <h1 className="mt-2 text-[30px] font-semibold tracking-[-0.045em] text-[#202923] sm:text-[34px]">
+            Laboratory readiness
+          </h1>
+          <p className="mt-2 max-w-xl text-[13px] leading-6 text-[#68716a]">
+            Current workstation condition, based on the latest recorded diagnostic evidence.
+          </p>
         </div>
-        <MachineTable
-          machines={recentMachines}
-          onSelect={onSelectMachine}
-          compact
-        />
+
+        <div className="min-w-[180px] border-l-2 border-[#9eb36c] pl-4">
+          <p className="text-[9px] font-bold uppercase tracking-[0.16em] text-[#899087]">
+            Data snapshot
+          </p>
+          <p className="mt-1 text-[12px] font-medium text-[#39453d]">
+            {snapshotDate}
+          </p>
+          <p className="mt-2 text-[10px] text-[#899087]">
+            Latest check: {latestVerified}
+          </p>
+        </div>
       </section>
 
-      <section>
-        <div className="mb-3 flex items-center justify-between">
+      <section aria-label="Readiness summary">
+        <div className="mb-3 flex flex-wrap items-end justify-between gap-2">
           <div>
-            <h2 className="font-semibold text-slate-900">Laboratory snapshot</h2>
-            <p className="mt-1 text-xs text-slate-500">
-              Current readiness summary by laboratory
+            <p className="text-[10px] font-bold uppercase tracking-[0.16em] text-[#7a8278]">
+              Readiness register
+            </p>
+            <p className="mt-1 text-[12px] text-[#737a72]">
+              {checkedCount} of {machines.length} workstations have recorded results
             </p>
           </div>
+          <p className="text-[11px] font-semibold tabular-nums text-[#4a594d]">
+            {readyPercentage}% ready
+          </p>
         </div>
 
-        {labs.length === 0 ? (
-          <div className="rounded-xl border border-slate-200 bg-white">
-            <EmptyState
-              icon={Building2}
-              title="No laboratories registered"
-              description="Registered labs will appear here."
+        <div className="grid grid-cols-2 border-l border-t border-[#d7d9d0] sm:grid-cols-3 xl:grid-cols-6">
+          {statusItems.map((item) => (
+            <div
+              key={item.label}
+              className="min-h-[112px] border-b border-r border-[#d7d9d0] bg-[#faf9f5] px-4 py-4 sm:px-5"
+            >
+              <div className="flex items-center gap-2">
+                <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${item.marker}`} />
+                <span className="text-[10px] font-semibold uppercase tracking-[0.08em] text-[#69736a]">
+                  {item.label}
+                </span>
+              </div>
+              <p className={`mt-3 text-[30px] font-semibold leading-none tracking-[-0.04em] tabular-nums ${item.valueClass}`}>
+                {item.value.toString().padStart(2, '0')}
+              </p>
+              <p className="mt-2 text-[10px] text-[#8b9189]">
+                {item.note}
+              </p>
+            </div>
+          ))}
+        </div>
+      </section>
+
+      <div className="grid gap-9 xl:grid-cols-[minmax(0,1.65fr)_minmax(280px,0.78fr)]">
+        <section className="min-w-0">
+          <div className="mb-4 flex flex-wrap items-end justify-between gap-3 border-b border-[#d7d9d0] pb-3">
+            <div>
+              <p className="text-[10px] font-bold uppercase tracking-[0.16em] text-[#7a8278]">
+                Inventory / 01
+              </p>
+              <h2 className="mt-1 text-[19px] font-semibold tracking-[-0.025em] text-[#202923]">
+                Workstation register
+              </h2>
+              <p className="mt-1 text-[11px] text-[#7c847c]">
+                Select a workstation to inspect checks and historical comparisons.
+              </p>
+            </div>
+            <span className="font-mono text-[11px] text-[#737a72]">
+              {machines.length.toString().padStart(2, '0')} MACHINES
+            </span>
+          </div>
+
+          {machines.length > 0 ? (
+            <MachineTable
+              machines={recentMachines}
+              onSelect={onSelectMachine}
+              compact
             />
-          </div>
-        ) : (
-          <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
-            {labs.slice(0, 6).map((lab) => {
-              const summary = labSummaries.find(
-                (item) => item.lab_id === lab.lab_id,
-              )
+          ) : (
+            <div className="border-b border-[#d7d9d0] py-12 text-center">
+              <Monitor size={22} className="mx-auto text-[#8b9589]" />
+              <p className="mt-3 text-[13px] font-semibold text-[#39453d]">
+                No workstations registered
+              </p>
+              <p className="mt-1 text-[11px] text-[#899087]">
+                Connected laboratory computers will appear here.
+              </p>
+            </div>
+          )}
 
-              const total = summary?.total_machines ?? 0
-              const ready = summary?.ready ?? 0
-              const percentage = total > 0
-                ? Math.round((ready / total) * 100)
-                : 0
+          <div className="mt-7 border-t border-[#d7d9d0] pt-4">
+            <div className="flex flex-wrap items-end justify-between gap-2">
+              <div>
+                <p className="text-[10px] font-bold uppercase tracking-[0.16em] text-[#7a8278]">
+                  Coverage / 02
+                </p>
+                <h2 className="mt-1 text-[16px] font-semibold text-[#202923]">
+                  Laboratory allocation
+                </h2>
+              </div>
+              <span className="font-mono text-[10px] text-[#7c847c]">
+                {labs.length.toString().padStart(2, '0')} LABS
+              </span>
+            </div>
 
-              return (
-                <div key={lab.lab_id} className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm shadow-slate-200/40">
-                  <div className="flex items-start justify-between">
-                    <span className="flex h-10 w-10 items-center justify-center rounded-lg bg-indigo-50 text-indigo-600">
-                      <Building2 size={19} />
-                    </span>
-                    <span className="text-xs font-semibold text-slate-500">
-                      {total} machines
-                    </span>
-                  </div>
-                  <h3 className="mt-3 font-semibold text-slate-900">{lab.name}</h3>
-                  <div className="mt-3 flex items-center justify-between text-xs">
-                    <span className="text-slate-500">Ready workstations</span>
-                    <span className="font-semibold text-emerald-700">{ready}/{total}</span>
-                  </div>
-                  <div className="mt-2 h-2 overflow-hidden rounded-full bg-slate-100">
+            {labs.length > 0 ? (
+              <div className="mt-2">
+                {labs.map((lab) => {
+                  const summary = labSummaries.find(
+                    (item) => item.lab_id === lab.lab_id,
+                  )
+                  const total = summary?.total_machines ?? 0
+                  const ready = summary?.ready ?? 0
+                  const percentage = total > 0
+                    ? Math.round((ready / total) * 100)
+                    : 0
+                  const needsReview = (summary?.needs_attention ?? 0)
+                    + (summary?.blocked ?? 0)
+                    + (summary?.unknown ?? 0)
+                    + (summary?.not_yet_checked ?? 0)
+
+                  return (
                     <div
-                      className="h-full rounded-full bg-emerald-500 transition-all"
-                      style={{ width: `${percentage}%` }}
-                    />
-                  </div>
-                  <p className="mt-2 text-right text-[11px] text-slate-400">
-                    {total > 0 ? `${percentage}% ready` : 'No assigned machines'}
-                  </p>
-                </div>
-              )
-            })}
+                      key={lab.lab_id}
+                      className="grid grid-cols-[minmax(0,1fr)_auto] gap-4 border-b border-[#e0e1da] py-4"
+                    >
+                      <div className="min-w-0">
+                        <p className="truncate text-[13px] font-semibold text-[#29362f]">
+                          {lab.name}
+                        </p>
+                        <p className="mt-1 text-[10px] text-[#838b82]">
+                          {total} assigned · {needsReview} require review
+                        </p>
+                        <div className="mt-3 h-[4px] w-full bg-[#e5e6de]">
+                          <div
+                            className="h-full bg-[#47765b]"
+                            style={{ width: `${percentage}%` }}
+                          />
+                        </div>
+                      </div>
+                      <div className="text-right">
+                        <p className="text-[16px] font-semibold tabular-nums text-[#2b5941]">
+                          {ready}/{total}
+                        </p>
+                        <p className="mt-1 text-[9px] uppercase tracking-[0.08em] text-[#899087]">
+                          Ready
+                        </p>
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+            ) : (
+              <p className="border-b border-[#e0e1da] py-6 text-[12px] text-[#838b82]">
+                No laboratories have been registered.
+              </p>
+            )}
           </div>
-        )}
-      </section>
+        </section>
+
+        <aside className="space-y-8">
+          <section className="border-t-2 border-[#344f3e] pt-3">
+            <p className="text-[10px] font-bold uppercase tracking-[0.16em] text-[#7a8278]">
+              Central records / 03
+            </p>
+            <h2 className="mt-1 text-[17px] font-semibold tracking-[-0.02em] text-[#202923]">
+              Diagnostic archive
+            </h2>
+
+            <dl className="mt-4">
+              <div className="flex items-center justify-between border-b border-[#dfe0d8] py-3">
+                <dt className="text-[11px] text-[#727b72]">
+                  Published profiles
+                </dt>
+                <dd className="text-[15px] font-semibold tabular-nums text-[#29362f]">
+                  {overview?.profiles ?? 0}
+                </dd>
+              </div>
+              <div className="flex items-center justify-between border-b border-[#dfe0d8] py-3">
+                <dt className="text-[11px] text-[#727b72]">
+                  Reports stored
+                </dt>
+                <dd className="text-[15px] font-semibold tabular-nums text-[#29362f]">
+                  {overview?.check_runs ?? 0}
+                </dd>
+              </div>
+              <div className="flex items-center justify-between border-b border-[#dfe0d8] py-3">
+                <dt className="text-[11px] text-[#727b72]">
+                  Verified machines
+                </dt>
+                <dd className="text-[15px] font-semibold tabular-nums text-[#29362f]">
+                  {checkedCount}
+                </dd>
+              </div>
+            </dl>
+          </section>
+
+          <section className="border-t-2 border-[#b47b34] pt-3">
+            <p className="text-[10px] font-bold uppercase tracking-[0.16em] text-[#7a8278]">
+              Follow-up / 04
+            </p>
+            <h2 className="mt-1 text-[17px] font-semibold tracking-[-0.02em] text-[#202923]">
+              Attention required
+            </h2>
+
+            {counts.attention + counts.blocked + counts.unknown + counts.notChecked + counts.unassigned > 0 ? (
+              <div className="mt-4 space-y-3">
+                {counts.blocked > 0 && (
+                  <div className="flex items-start gap-3">
+                    <span className="mt-1 h-2 w-2 shrink-0 rounded-full bg-[#b34b42]" />
+                    <p className="text-[11px] leading-5 text-[#606960]">
+                      <strong className="font-semibold text-[#a13f38]">{counts.blocked}</strong>
+                      {' '}workstations are blocked by required checks.
+                    </p>
+                  </div>
+                )}
+                {counts.attention > 0 && (
+                  <div className="flex items-start gap-3">
+                    <span className="mt-1 h-2 w-2 shrink-0 rounded-full bg-[#b47b34]" />
+                    <p className="text-[11px] leading-5 text-[#606960]">
+                      <strong className="font-semibold text-[#946126]">{counts.attention}</strong>
+                      {' '}workstations need attention.
+                    </p>
+                  </div>
+                )}
+                {counts.unknown + counts.notChecked > 0 && (
+                  <div className="flex items-start gap-3">
+                    <span className="mt-1 h-2 w-2 shrink-0 rounded-full bg-[#77828a]" />
+                    <p className="text-[11px] leading-5 text-[#606960]">
+                      <strong className="font-semibold text-[#53616a]">
+                        {counts.unknown + counts.notChecked}
+                      </strong>
+                      {' '}workstations lack conclusive verification.
+                    </p>
+                  </div>
+                )}
+                {counts.unassigned > 0 && (
+                  <div className="flex items-start gap-3">
+                    <span className="mt-1 h-2 w-2 shrink-0 rounded-full bg-[#647f80]" />
+                    <p className="text-[11px] leading-5 text-[#606960]">
+                      <strong className="font-semibold text-[#496767]">{counts.unassigned}</strong>
+                      {' '}workstations are not assigned to a laboratory.
+                    </p>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <p className="mt-3 text-[12px] leading-6 text-[#68766b]">
+                No outstanding readiness issues are recorded in the current snapshot.
+              </p>
+            )}
+          </section>
+        </aside>
+      </div>
     </div>
   )
 }
 
-// ==================================================
-// LABORATORY PAGE
+
 // ==================================================
 
 function LaboratoriesPage({
@@ -1721,32 +1738,36 @@ function MachineDrawer({
 // MAIN APPLICATION
 // ==================================================
 
-const navigation: { id: View; label: string; icon: LucideIcon }[] = [
-  { id: 'overview', label: 'Overview', icon: LayoutDashboard },
-  { id: 'laboratories', label: 'Laboratories', icon: Building2 },
-  { id: 'machines', label: 'Machines', icon: Monitor },
-  { id: 'profiles', label: 'Readiness profiles', icon: Layers3 },
+const navigation: {
+  id: View
+  label: string
+  icon: LucideIcon
+  group: string
+}[] = [
+  { id: 'overview', label: 'Overview', icon: LayoutDashboard, group: 'OPERATIONS' },
+  { id: 'machines', label: 'Workstations', icon: Monitor, group: 'OPERATIONS' },
+  { id: 'laboratories', label: 'Laboratories', icon: Building2, group: 'OPERATIONS' },
+  { id: 'profiles', label: 'Diagnostic profiles', icon: Layers3, group: 'CONFIGURATION' },
 ]
 
 const viewTitles: Record<View, { title: string; subtitle: string }> = {
   overview: {
-    title: 'Overview',
-    subtitle: 'A live view of your computer laboratory readiness.',
+    title: 'Operations overview',
+    subtitle: 'Current readiness across registered laboratory workstations.',
   },
   laboratories: {
     title: 'Laboratories',
-    subtitle: 'Manage visibility into registered laboratory readiness.',
+    subtitle: 'Laboratory assignments and readiness summaries.',
   },
   machines: {
-    title: 'Machines',
-    subtitle: 'Inspect workstation inventory and latest verification.',
+    title: 'Workstations',
+    subtitle: 'Registered computers and their latest diagnostic evidence.',
   },
   profiles: {
-    title: 'Readiness profiles',
-    subtitle: 'Review the diagnostic profiles registered in BENCHCHECK.',
+    title: 'Diagnostic profiles',
+    subtitle: 'Approved sets of checks used to verify practical readiness.',
   },
 }
-
 function App() {
   const [activeView, setActiveView] = useState<View>('overview')
   const [mobileNavOpen, setMobileNavOpen] = useState(false)
@@ -1955,156 +1976,202 @@ function App() {
   const page = viewTitles[activeView]
 
   return (
-    <div className="min-h-screen bg-[#f5f7fb] text-slate-800">
+    <div className="min-h-screen bg-[#f4f3ed] text-[#202923]">
       {mobileNavOpen && (
         <button
-          className="fixed inset-0 z-30 bg-slate-950/40 lg:hidden"
+          className="fixed inset-0 z-30 bg-[#172b25]/50 lg:hidden"
           onClick={() => setMobileNavOpen(false)}
           aria-label="Close navigation"
         />
       )}
 
-      <aside className={`fixed inset-y-0 left-0 z-40 flex w-[250px] flex-col bg-[#17243b] text-white transition-transform duration-200 ${
-        mobileNavOpen ? 'translate-x-0' : '-translate-x-full'
-      } lg:translate-x-0`}>
-        <div className="flex h-[76px] items-center gap-3 border-b border-white/10 px-6">
-          <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-indigo-500">
-            <ShieldCheck size={23} strokeWidth={2.2} />
+      <aside
+        className={`fixed inset-y-0 left-0 z-40 flex w-[238px] flex-col border-r border-[#2b4038] bg-[#192d27] text-[#f3f3eb] transition-transform duration-200 ${
+          mobileNavOpen ? 'translate-x-0' : '-translate-x-full'
+        } lg:translate-x-0`}
+      >
+        <div className="flex h-[76px] items-center gap-3 border-b border-white/10 px-5">
+          <div className="flex h-9 w-9 items-center justify-center border border-[#d4df8b]/40 bg-[#d4df8b] text-[#20332b]">
+            <ShieldCheck size={21} strokeWidth={2} />
           </div>
-          <div>
-            <p className="text-[17px] font-extrabold tracking-[0.08em]">BENCHCHECK</p>
-            <p className="text-[9px] font-semibold tracking-[0.2em] text-slate-400">LAB READINESS PLATFORM</p>
+
+          <div className="min-w-0">
+            <p className="text-[15px] font-bold tracking-[0.08em] text-white">
+              BENCHCHECK
+            </p>
+            <p className="mt-0.5 text-[8px] font-semibold tracking-[0.2em] text-[#a7b3a9]">
+              LAB SYSTEMS / CENTRAL
+            </p>
           </div>
+
           <button
             onClick={() => setMobileNavOpen(false)}
-            className="ml-auto rounded-md p-1 text-slate-400 hover:bg-white/10 lg:hidden"
+            className="ml-auto rounded-sm p-1 text-[#a7b3a9] hover:bg-white/10 lg:hidden"
             aria-label="Close menu"
           >
-            <X size={18} />
+            <X size={17} />
           </button>
         </div>
 
-        <div className="px-4 pt-7">
-          <p className="mb-3 px-3 text-[10px] font-bold uppercase tracking-[0.17em] text-slate-500">
-            Workspace
-          </p>
-          <nav className="space-y-1">
-            {navigation.map((item) => {
-              const Icon = item.icon
-              const active = activeView === item.id
+        <nav className="flex-1 overflow-y-auto px-3 py-6">
+          {navigation.map((item, index) => {
+            const Icon = item.icon
+            const active = activeView === item.id
+            const showGroup = index === 0
+              || navigation[index - 1].group !== item.group
 
-              return (
+            return (
+              <div key={item.id}>
+                {showGroup && (
+                  <p className={`${index === 0 ? '' : 'mt-7'} mb-2 px-3 text-[9px] font-bold tracking-[0.18em] text-[#819187]`}>
+                    {item.group}
+                  </p>
+                )}
+
                 <button
-                  key={item.id}
                   onClick={() => handleNavigate(item.id)}
-                  className={`flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-left text-sm font-medium transition ${
+                  aria-current={active ? 'page' : undefined}
+                  className={`group relative flex min-h-[42px] w-full items-center gap-3 px-3 text-left text-[12px] font-medium transition-colors duration-150 ${
                     active
-                      ? 'bg-indigo-500/20 text-white'
-                      : 'text-slate-400 hover:bg-white/5 hover:text-white'
+                      ? 'bg-[#30483e] text-[#e0e9a8]'
+                      : 'text-[#b4c0b6] hover:bg-white/[0.06] hover:text-white'
                   }`}
                 >
-                  <Icon size={18} className={active ? 'text-indigo-300' : 'text-slate-500'} />
-                  <span>{item.label}</span>
-                  {active && <span className="ml-auto h-1.5 w-1.5 rounded-full bg-indigo-300" />}
-                </button>
-              )
-            })}
-          </nav>
-        </div>
+                  {active && (
+                    <span className="absolute bottom-2 left-0 top-2 w-[2px] bg-[#d4df8b]" />
+                  )}
 
-        <div className="mt-auto border-t border-white/10 p-4">
-          <div className="rounded-xl border border-white/10 bg-white/[0.04] p-3">
-            <div className="flex items-center gap-2">
-              <span className="h-2 w-2 rounded-full bg-emerald-400" />
-              <span className="text-xs font-semibold text-slate-200">Local instance</span>
-            </div>
-            <p className="mt-2 text-[10px] leading-5 text-slate-500">
-              Connected through the local BENCHCHECK API.
+                  <Icon
+                    size={16}
+                    strokeWidth={active ? 2.1 : 1.7}
+                    className={active ? 'text-[#d4df8b]' : 'text-[#8e9e92] group-hover:text-[#c9d4c9]'}
+                  />
+                  <span>{item.label}</span>
+                </button>
+              </div>
+            )
+          })}
+        </nav>
+
+        <div className="border-t border-white/10 px-4 py-4">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[10px] font-semibold text-[#d5ddd4]">
+              Central service
+            </span>
+            <HealthIndicator health={health} />
+          </div>
+
+          <div className="mt-3 border-t border-white/10 pt-3">
+            <p className="text-[8px] font-bold tracking-[0.16em] text-[#819187]">
+              LOCAL INSTANCE
             </p>
-            <p className="mt-2 break-all font-mono text-[9px] text-slate-500">
+            <p className="mt-1 font-mono text-[10px] text-[#c2cec4]">
               127.0.0.1:8080
             </p>
           </div>
-          <p className="mt-4 text-center text-[10px] text-slate-600">
-            BENCHCHECK · Development build
+
+          <p className="mt-4 text-[8px] tracking-[0.1em] text-[#718278]">
+            BENCHCHECK / DEVELOPMENT
           </p>
         </div>
       </aside>
 
-      <div className="min-h-screen lg:pl-[250px]">
-        <header className="sticky top-0 z-20 flex h-[76px] items-center justify-between gap-3 border-b border-slate-200 bg-white/95 px-4 backdrop-blur sm:px-7">
+      <div className="min-h-screen lg:pl-[238px]">
+        <header className="sticky top-0 z-20 flex min-h-[68px] items-center justify-between gap-3 border-b border-[#d7d9d0] bg-[#faf9f5] px-4 sm:px-7">
           <div className="flex min-w-0 items-center gap-3">
             <button
               onClick={() => setMobileNavOpen(true)}
-              className="rounded-lg border border-slate-200 p-2 text-slate-600 lg:hidden"
+              className="border border-[#d7d9d0] p-2 text-[#48554b] hover:bg-[#efefe7] lg:hidden"
               aria-label="Open navigation"
             >
-              <Menu size={19} />
+              <Menu size={17} />
             </button>
+
             <div className="min-w-0">
-              <p className="truncate text-sm font-bold text-slate-900">{page.title}</p>
-              <p className="hidden truncate text-xs text-slate-400 sm:block">
-                {page.subtitle}
+              <p className="text-[9px] font-bold uppercase tracking-[0.17em] text-[#899087]">
+                BENCHCHECK / CENTRAL
+              </p>
+              <p className="mt-1 truncate text-[13px] font-semibold text-[#303c34]">
+                {page.title}
               </p>
             </div>
           </div>
 
-          <div className="flex shrink-0 items-center gap-2 sm:gap-3">
-            <HealthIndicator health={health} />
+          <div className="flex shrink-0 items-center gap-3 sm:gap-5">
+            <div className="hidden sm:block">
+              <HealthIndicator health={health} />
+            </div>
+
             <button
-              onClick={() => { setLoading(true); setError(null); void loadDashboard() }}
+              onClick={() => {
+                setLoading(true)
+                setError(null)
+                void loadDashboard()
+              }}
               disabled={loading}
-              className="flex h-9 items-center gap-2 rounded-lg border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-600 transition hover:bg-slate-50 disabled:opacity-50"
+              className="flex h-9 items-center gap-2 border border-[#cfd3c8] bg-[#faf9f5] px-3 text-[11px] font-semibold text-[#465348] transition-colors hover:bg-[#efefe7] disabled:opacity-50"
             >
-              <RefreshCw size={14} className={loading ? 'animate-spin' : ''} />
-              <span className="hidden sm:inline">Refresh</span>
+              <RefreshCw
+                size={13}
+                className={loading ? 'animate-spin' : ''}
+              />
+              <span>Synchronize</span>
             </button>
           </div>
         </header>
 
-        <main className="mx-auto max-w-[1500px] px-4 py-7 sm:px-7 lg:px-9">
+        <main className="mx-auto max-w-[1600px] px-4 py-7 sm:px-7 sm:py-8 xl:px-9">
           {error && (
-            <div className="mb-6 flex flex-col gap-3 rounded-xl border border-rose-200 bg-rose-50 p-4 sm:flex-row sm:items-center sm:justify-between">
+            <div className="mb-6 flex flex-col gap-3 border-l-[3px] border-[#b34b42] bg-[#f8eeeb] px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
               <div className="flex items-start gap-3">
-                <AlertTriangle className="mt-0.5 shrink-0 text-rose-600" size={19} />
+                <AlertTriangle className="mt-0.5 shrink-0 text-[#a13f38]" size={17} />
                 <div>
-                  <p className="text-sm font-semibold text-rose-800">Unable to load central server data</p>
-                  <p className="mt-1 break-words text-xs text-rose-700">{error}</p>
+                  <p className="text-[12px] font-semibold text-[#843d36]">
+                    Central data could not be refreshed
+                  </p>
+                  <p className="mt-1 break-words text-[11px] text-[#9a5b53]">
+                    {error}
+                  </p>
                 </div>
               </div>
+
               <button
-                onClick={() => { setLoading(true); setError(null); void loadDashboard() }}
-                className="rounded-lg border border-rose-200 bg-white px-3 py-2 text-xs font-semibold text-rose-700 hover:bg-rose-100"
+                onClick={() => {
+                  setLoading(true)
+                  setError(null)
+                  void loadDashboard()
+                }}
+                className="border border-[#d9b9b2] px-3 py-2 text-[10px] font-semibold text-[#843d36] hover:bg-[#f3e3df]"
               >
-                Retry connection
+                Retry
               </button>
             </div>
           )}
 
           {loading && !overview ? (
-            <div className="rounded-xl border border-slate-200 bg-white p-10 text-center">
-              <RefreshCw className="mx-auto animate-spin text-indigo-600" size={24} />
-              <p className="mt-3 text-sm font-semibold text-slate-700">Connecting to BENCHCHECK Central</p>
-              <p className="mt-1 text-xs text-slate-400">Loading laboratory, machine and profile data...</p>
+            <div className="border-y border-[#d7d9d0] py-16 text-center">
+              <RefreshCw
+                className="mx-auto animate-spin text-[#53765d]"
+                size={22}
+              />
+              <p className="mt-4 text-[13px] font-semibold text-[#39453d]">
+                Connecting to Central
+              </p>
+              <p className="mt-1 text-[11px] text-[#899087]">
+                Loading laboratory and workstation records.
+              </p>
             </div>
           ) : (
             <>
               {activeView === 'overview' && (
-                <div className="mb-6">
-                  <SectionHeading
-                    eyebrow="Central monitoring"
-                    title="Laboratory overview"
-                    description="A live view of your computer laboratory readiness."
-                  />
-                  <OverviewPage
-                    overview={overview}
-                    machines={machineRows}
-                    labs={labs}
-                    labSummaries={labSummaries}
-                    referenceNow={referenceNow}
-                    onSelectMachine={openMachine}
-                  />
-                </div>
+                <OverviewPage
+                  overview={overview}
+                  machines={machineRows}
+                  labs={labs}
+                  labSummaries={labSummaries}
+                  referenceNow={referenceNow}
+                  onSelectMachine={openMachine}
+                />
               )}
 
               {activeView === 'laboratories' && (
@@ -2127,9 +2194,9 @@ function App() {
             </>
           )}
 
-          <footer className="mt-10 flex flex-col justify-between gap-2 border-t border-slate-200 py-5 text-[11px] text-slate-400 sm:flex-row">
-            <span>BENCHCHECK · Computer laboratory readiness</span>
-            <span>Evidence-based diagnostics · Local development</span>
+          <footer className="mt-12 flex flex-col justify-between gap-2 border-t border-[#d7d9d0] py-4 text-[9px] tracking-[0.04em] text-[#899087] sm:flex-row">
+            <span>BENCHCHECK / COMPUTER LABORATORY READINESS</span>
+            <span>LOCAL-FIRST · EVIDENCE-BASED DIAGNOSTICS</span>
           </footer>
         </main>
       </div>
@@ -2154,7 +2221,6 @@ function App() {
         />
       )}
     </div>
-  )
-}
+  )}
 
 export default App

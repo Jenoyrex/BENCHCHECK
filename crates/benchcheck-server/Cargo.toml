@@ -29,6 +29,7 @@ uuid = {
     features = ["v4"]
 }
 sha2 = "0.11"
+
 benchcheck-core = {
     path = "../benchcheck-core"
 }

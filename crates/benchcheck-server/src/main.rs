@@ -1,4 +1,5 @@
 mod db;
+mod local_access;
 mod models;
 
 use anyhow::Result;
@@ -25,6 +26,7 @@ use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
 
 use std::collections::HashSet;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1149,8 +1151,7 @@ async fn main() -> Result<()> {
 
     println!("\n[2/4] Registering API routes...");
 
-    let app = Router::new()
-        .route("/health", get(health))
+    let admin_routes = Router::new()
         .route("/api/v1/overview", get(overview))
         .route("/api/v1/labs", get(list_labs).post(create_lab))
         .route(
@@ -1163,7 +1164,6 @@ async fn main() -> Result<()> {
             axum::routing::post(issue_credential),
         )
         .route("/api/v1/profiles", get(list_profiles).post(create_profile))
-        .route("/api/v1/agents/reports", axum::routing::post(submit_report))
         .route("/api/v1/machines/{machine_id}/runs", get(list_machine_runs))
         .route(
             "/api/v1/machines/{machine_id}/latest",
@@ -1171,6 +1171,12 @@ async fn main() -> Result<()> {
         )
         .route("/api/v1/runs/{run_id}", get(get_run_detail))
         .route("/api/v1/labs/{lab_id}/readiness", get(lab_readiness))
+        .route_layer(axum::middleware::from_fn(local_access::require_local_admin));
+
+    let app = Router::new()
+        .route("/health", get(health))
+        .route("/api/v1/agents/reports", axum::routing::post(submit_report))
+        .merge(admin_routes)
         .with_state(state);
 
     println!("      GET  /health");
@@ -1203,7 +1209,11 @@ async fn main() -> Result<()> {
     println!("      Press CTRL+C to stop.");
     println!("========================================\n");
 
-    axum::serve(listener, app).await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await?;
 
     Ok(())
 }
