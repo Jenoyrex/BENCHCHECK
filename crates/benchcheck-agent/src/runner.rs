@@ -1,4 +1,4 @@
-use crate::diagnostics::{check_tcp_connection, query_windows_service_state};
+﻿use crate::diagnostics::{check_tcp_connection, query_windows_service_state};
 use benchcheck_core::{
     CheckDefinition, CheckKind, CheckResult, CheckStatus, MachineInfo, Profile, PythonPackage,
 };
@@ -14,6 +14,7 @@ use sysinfo::Disks;
 use wait_timeout::ChildExt;
 
 const COMMAND_TIMEOUT_SECONDS: u64 = 15;
+const GIB_BYTES: f64 = 1024.0 * 1024.0 * 1024.0;
 
 // ==================================================
 // RUN ALL PROFILE CHECKS
@@ -142,7 +143,7 @@ fn run_single_check(check: &CheckDefinition, machine: &MachineInfo) -> CheckResu
         }
 
         // ------------------------------------------
-        // MINIMUM RAM
+        // TCP CONNECTIVITY
         // ------------------------------------------
         CheckKind::TcpConnect {
             host,
@@ -172,6 +173,9 @@ fn run_single_check(check: &CheckDefinition, machine: &MachineInfo) -> CheckResu
             }
         }
 
+        // ------------------------------------------
+        // WINDOWS SERVICE
+        // ------------------------------------------
         CheckKind::WindowsServiceRunning { service_name } => {
             let expected = format!("Windows service {} is running", service_name);
 
@@ -203,12 +207,16 @@ fn run_single_check(check: &CheckDefinition, machine: &MachineInfo) -> CheckResu
                 ),
             }
         }
+
+        // ------------------------------------------
+        // MINIMUM TOTAL RAM
+        // ------------------------------------------
         CheckKind::MinimumRamGb { minimum } => {
-            let gib = 1024.0 * 1024.0 * 1024.0;
+            // A hardware requirement must use installed RAM,
+            // not memory currently available to applications.
+            let total_gib = machine.total_memory_bytes as f64 / GIB_BYTES;
 
-            let available_gib = machine.available_memory_bytes as f64 / gib;
-
-            let passed = available_gib >= *minimum as f64;
+            let passed = total_gib >= *minimum as f64;
 
             CheckResult {
                 id: check.id.clone(),
@@ -219,14 +227,14 @@ fn run_single_check(check: &CheckDefinition, machine: &MachineInfo) -> CheckResu
                 } else {
                     CheckStatus::Fail
                 },
-                expected: format!("At least {} GiB available RAM", minimum),
-                observed: format!("{:.2} GiB available", available_gib),
+                expected: format!("At least {} GiB total RAM", minimum),
+                observed: format!("{:.2} GiB total RAM", total_gib),
                 message: if passed {
-                    "Available memory meets the requirement.".to_string()
+                    "Installed memory meets the requirement.".to_string()
                 } else {
                     format!(
-                        "Insufficient available memory. Required: {} GiB, available: {:.2} GiB.",
-                        minimum, available_gib
+                        "Insufficient installed RAM. Required: {} GiB, detected: {:.2} GiB.",
+                        minimum, total_gib
                     )
                 },
             }
@@ -265,9 +273,7 @@ fn run_single_check(check: &CheckDefinition, machine: &MachineInfo) -> CheckResu
             minimum,
         } => match inspect_disk_space(mount_point) {
             Ok((actual_mount, available_bytes)) => {
-                let gib = 1024.0 * 1024.0 * 1024.0;
-
-                let available_gib = available_bytes as f64 / gib;
+                let available_gib = available_bytes as f64 / GIB_BYTES;
 
                 let passed = available_gib >= *minimum as f64;
 
@@ -626,6 +632,7 @@ public class BenchCheckProbe {
 
 // ==================================================
 // CONTROLLED PROCESS EXECUTION WITH TIMEOUT
+// NOTE: Pipe draining is addressed in a later step.
 // ==================================================
 
 fn execute_command(
@@ -693,8 +700,51 @@ fn execute_command(
 
 #[cfg(test)]
 mod tests {
-
     use super::*;
+
+    fn minimum_ram_check(minimum: u64) -> CheckDefinition {
+        CheckDefinition {
+            id: "minimum-ram".to_string(),
+            name: "Minimum RAM".to_string(),
+            required: true,
+            kind: CheckKind::MinimumRamGb { minimum },
+        }
+    }
+
+    fn machine_with_memory(total_gib: u64, available_gib: u64) -> MachineInfo {
+        MachineInfo {
+            hostname: "TEST-PC".to_string(),
+            operating_system: "windows".to_string(),
+            architecture: "x86_64".to_string(),
+            logical_cpu_count: 8,
+            total_memory_bytes: total_gib * 1024 * 1024 * 1024,
+            available_memory_bytes: available_gib * 1024 * 1024 * 1024,
+        }
+    }
+
+    #[test]
+    fn minimum_ram_uses_total_memory_even_when_available_memory_is_low() {
+        let check = minimum_ram_check(8);
+        let machine = machine_with_memory(16, 2);
+
+        let result = run_single_check(&check, &machine);
+
+        assert_eq!(result.status, CheckStatus::Pass);
+        assert_eq!(result.expected, "At least 8 GiB total RAM");
+        assert_eq!(result.observed, "16.00 GiB total RAM");
+    }
+
+    #[test]
+    fn minimum_ram_fails_when_total_memory_is_below_requirement() {
+        let check = minimum_ram_check(8);
+        let machine = machine_with_memory(4, 3);
+
+        let result = run_single_check(&check, &machine);
+
+        assert_eq!(result.status, CheckStatus::Fail);
+        assert_eq!(result.expected, "At least 8 GiB total RAM");
+        assert_eq!(result.observed, "4.00 GiB total RAM");
+    }
 
     #[test]
     fn parses_python_version() {
