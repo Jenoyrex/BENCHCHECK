@@ -1,4 +1,4 @@
-use benchcheck_core::MachineInfo;
+﻿use benchcheck_core::MachineInfo;
 use std::env;
 use sysinfo::System;
 
@@ -7,9 +7,7 @@ pub fn collect_machine_info() -> MachineInfo {
 
     system.refresh_memory();
 
-    let hostname = env::var("COMPUTERNAME")
-        .or_else(|_| env::var("HOSTNAME"))
-        .unwrap_or_else(|_| "unknown".to_string());
+    let hostname = System::host_name().unwrap_or_else(|| "unknown".to_string());
 
     let logical_cpu_count = std::thread::available_parallelism()
         .map(|count| count.get())
