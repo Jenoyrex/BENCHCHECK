@@ -1,3 +1,4 @@
+mod audit;
 mod db;
 mod local_access;
 mod models;
@@ -90,6 +91,241 @@ mod credential_token_tests {
     }
 }
 
+#[cfg(test)]
+mod administrator_audit_tests {
+    use super::*;
+    use benchcheck_core::{CheckDefinition, CheckKind};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_DATABASE_ID: AtomicU64 = AtomicU64::new(0);
+
+    struct TestDatabase {
+        path: PathBuf,
+        pool: SqlitePool,
+    }
+
+    impl TestDatabase {
+        async fn new() -> Self {
+            let id = NEXT_DATABASE_ID.fetch_add(1, Ordering::Relaxed);
+            let timestamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "benchcheck-admin-audit-{}-{timestamp}-{id}.db",
+                std::process::id()
+            ));
+            let pool = db::connect_and_initialize(&path).await.unwrap();
+            Self { path, pool }
+        }
+
+        fn state(&self) -> AppState {
+            AppState {
+                pool: self.pool.clone(),
+            }
+        }
+
+        async fn cleanup(self) {
+            self.pool.close().await;
+            let _ = std::fs::remove_file(self.path);
+        }
+    }
+
+    async fn event_count(pool: &SqlitePool) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM audit_events")
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    async fn event_details(pool: &SqlitePool, action: &str) -> serde_json::Value {
+        let details: String =
+            sqlx::query_scalar("SELECT details_json FROM audit_events WHERE action = ?")
+                .bind(action)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        serde_json::from_str(&details).unwrap()
+    }
+
+    async fn add_machine(pool: &SqlitePool, machine_id: &str) {
+        sqlx::query(
+            r#"INSERT INTO machines (
+                machine_id, lab_id, hostname, operating_system, architecture,
+                logical_cpu_count, total_memory_bytes,
+                first_seen_unix_seconds, last_seen_unix_seconds
+            ) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?)"#,
+        )
+        .bind(machine_id)
+        .bind("AUDIT-PC")
+        .bind("windows")
+        .bind("x86_64")
+        .bind(8_i64)
+        .bind(16_i64 * 1024 * 1024 * 1024)
+        .bind(1_i64)
+        .bind(1_i64)
+        .execute(pool)
+        .await
+        .unwrap_or_else(|_| panic!("test machine insert should succeed"));
+    }
+
+    #[tokio::test]
+    async fn lab_creation_writes_one_matching_audit_event() {
+        let database = TestDatabase::new().await;
+        let (status, Json(lab)) = create_lab(
+            State(database.state()),
+            Json(CreateLabRequest {
+                name: "Audit Lab".to_string(),
+            }),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("lab creation should succeed"));
+
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(event_count(&database.pool).await, 1);
+        let details = event_details(&database.pool, "lab.created").await;
+        assert_eq!(details["lab_id"], lab.lab_id);
+        assert_eq!(details["name"], "Audit Lab");
+
+        database.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn machine_registration_and_profile_creation_are_audited() {
+        let database = TestDatabase::new().await;
+        let (_, Json(machine)) = register_machine(
+            State(database.state()),
+            Json(RegisterMachineRequest {
+                lab_id: None,
+                hostname: "AUDIT-PC".to_string(),
+                operating_system: "windows".to_string(),
+                architecture: "x86_64".to_string(),
+                logical_cpu_count: 8,
+                total_memory_bytes: 16 * 1024 * 1024 * 1024,
+            }),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("machine registration should succeed"));
+        let machine_details = event_details(&database.pool, "machine.registered").await;
+        assert_eq!(machine_details["machine_id"], machine.machine_id);
+        assert_eq!(machine_details["hostname"], "AUDIT-PC");
+
+        let profile = Profile {
+            id: "audit-profile".to_string(),
+            name: "Audit Profile".to_string(),
+            version: 1,
+            checks: vec![CheckDefinition {
+                id: "python".to_string(),
+                name: "Python available".to_string(),
+                required: true,
+                kind: CheckKind::PythonAvailable,
+            }],
+        };
+        let (status, Json(profile_summary)) =
+            create_profile(State(database.state()), Json(profile))
+                .await
+                .unwrap_or_else(|_| panic!("profile creation should succeed"));
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(profile_summary.profile_id, "audit-profile");
+
+        let profile_details = event_details(&database.pool, "profile.created").await;
+        assert_eq!(profile_details["profile_id"], "audit-profile");
+        assert_eq!(profile_details["version"], 1);
+        assert_eq!(profile_details["check_count"], 1);
+        assert_eq!(event_count(&database.pool).await, 2);
+
+        database.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn credential_issuance_audit_excludes_token_and_hash() {
+        let database = TestDatabase::new().await;
+        add_machine(&database.pool, "machine-audit").await;
+
+        let (_, Json(response)) =
+            issue_credential(State(database.state()), Path("machine-audit".to_string()))
+                .await
+                .unwrap_or_else(|_| panic!("credential issuance should succeed"));
+        let details = event_details(&database.pool, "agent_credential.issued").await;
+        let details_text = details.to_string();
+        let token_hash: Vec<u8> =
+            sqlx::query_scalar("SELECT token_hash FROM agent_credentials WHERE credential_id = ?")
+                .bind(details["credential_id"].as_str().unwrap())
+                .fetch_one(&database.pool)
+                .await
+                .unwrap();
+        let hash_hex = token_hash
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+
+        assert_eq!(details["machine_id"], "machine-audit");
+        assert!(!details_text.contains(&response.token));
+        assert!(!details_text.contains(&hash_hex));
+        assert_eq!(
+            token_hash,
+            Sha256::digest(response.token.as_bytes()).to_vec()
+        );
+        assert_eq!(event_count(&database.pool).await, 1);
+
+        database.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn audit_insert_failure_rolls_back_lab_and_credential_changes() {
+        let database = TestDatabase::new().await;
+        sqlx::query(
+            "CREATE TRIGGER reject_audit BEFORE INSERT ON audit_events BEGIN SELECT RAISE(ABORT, 'audit rejected'); END",
+        )
+        .execute(&database.pool)
+        .await
+        .unwrap();
+
+        let lab_result = create_lab(
+            State(database.state()),
+            Json(CreateLabRequest {
+                name: "Must Roll Back".to_string(),
+            }),
+        )
+        .await;
+        assert!(lab_result.is_err());
+        let lab_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM labs")
+            .fetch_one(&database.pool)
+            .await
+            .unwrap();
+        assert_eq!(lab_count, 0);
+
+        add_machine(&database.pool, "machine-rollback").await;
+        let credential_result = issue_credential(
+            State(database.state()),
+            Path("machine-rollback".to_string()),
+        )
+        .await;
+        assert!(credential_result.is_err());
+        let credential_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agent_credentials")
+            .fetch_one(&database.pool)
+            .await
+            .unwrap();
+        assert_eq!(credential_count, 0);
+        assert_eq!(event_count(&database.pool).await, 0);
+
+        database.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn read_only_administrator_operation_does_not_write_audit_event() {
+        let database = TestDatabase::new().await;
+        let labs = list_labs(State(database.state()))
+            .await
+            .unwrap_or_else(|_| panic!("listing labs should succeed"));
+
+        assert!(labs.0.is_empty());
+        assert_eq!(event_count(&database.pool).await, 0);
+
+        database.cleanup().await;
+    }
+}
+
 // ==================================================
 // APPLICATION STATE
 // ==================================================
@@ -121,6 +357,13 @@ fn database_error(error: sqlx::Error) -> ApiError {
     ApiError(
         StatusCode::INTERNAL_SERVER_ERROR,
         "Database operation failed.".to_string(),
+    )
+}
+
+fn audit_error(_: anyhow::Error) -> ApiError {
+    ApiError(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "Audit logging failed; the operation was not completed.".to_string(),
     )
 }
 
@@ -214,6 +457,7 @@ async fn create_lab(
     let lab_id = Uuid::new_v4().to_string();
     let timestamp = now_unix_seconds()?;
 
+    let mut transaction = state.pool.begin().await.map_err(database_error)?;
     let result = sqlx::query(
         r#"
         INSERT INTO labs (
@@ -227,7 +471,7 @@ async fn create_lab(
     .bind(&lab_id)
     .bind(&name)
     .bind(timestamp)
-    .execute(&state.pool)
+    .execute(&mut *transaction)
     .await;
 
     if let Err(error) = result {
@@ -242,6 +486,16 @@ async fn create_lab(
 
         return Err(database_error(error));
     }
+
+    audit::record_event(
+        &mut transaction,
+        audit::LOCAL_ADMIN_ACTOR,
+        "lab.created",
+        &serde_json::json!({"lab_id": &lab_id, "name": &name}),
+    )
+    .await
+    .map_err(audit_error)?;
+    transaction.commit().await.map_err(database_error)?;
 
     Ok((
         StatusCode::CREATED,
@@ -318,6 +572,7 @@ async fn register_machine(
     let operating_system = request.operating_system.trim().to_string();
     let architecture = request.architecture.trim().to_string();
 
+    let mut transaction = state.pool.begin().await.map_err(database_error)?;
     sqlx::query(
         r#"
         INSERT INTO machines (
@@ -343,9 +598,23 @@ async fn register_machine(
     .bind(total_memory_bytes)
     .bind(timestamp)
     .bind(timestamp)
-    .execute(&state.pool)
+    .execute(&mut *transaction)
     .await
     .map_err(database_error)?;
+
+    audit::record_event(
+        &mut transaction,
+        audit::LOCAL_ADMIN_ACTOR,
+        "machine.registered",
+        &serde_json::json!({
+            "machine_id": &machine_id,
+            "lab_id": lab_id,
+            "hostname": &hostname,
+        }),
+    )
+    .await
+    .map_err(audit_error)?;
+    transaction.commit().await.map_err(database_error)?;
 
     Ok((
         StatusCode::CREATED,
@@ -437,6 +706,7 @@ async fn create_profile(
 
     let timestamp = now_unix_seconds()?;
 
+    let mut transaction = state.pool.begin().await.map_err(database_error)?;
     let result = sqlx::query(
         r#"
         INSERT INTO profiles (
@@ -454,7 +724,7 @@ async fn create_profile(
     .bind(&profile.name)
     .bind(&definition)
     .bind(timestamp)
-    .execute(&state.pool)
+    .execute(&mut *transaction)
     .await;
 
     if let Err(error) = result {
@@ -469,6 +739,20 @@ async fn create_profile(
 
         return Err(database_error(error));
     }
+
+    audit::record_event(
+        &mut transaction,
+        audit::LOCAL_ADMIN_ACTOR,
+        "profile.created",
+        &serde_json::json!({
+            "profile_id": &profile.id,
+            "version": profile.version,
+            "check_count": profile.checks.len(),
+        }),
+    )
+    .await
+    .map_err(audit_error)?;
+    transaction.commit().await.map_err(database_error)?;
 
     Ok((
         StatusCode::CREATED,
@@ -548,7 +832,7 @@ async fn issue_credential(
 
     // Reissuing a credential revokes previous credentials
     // for this machine.
-    sqlx::query(
+    let revoked_count = sqlx::query(
         r#"
         UPDATE agent_credentials
         SET revoked_at_unix_seconds = ?
@@ -560,7 +844,8 @@ async fn issue_credential(
     .bind(&machine_id)
     .execute(&mut *transaction)
     .await
-    .map_err(database_error)?;
+    .map_err(database_error)?
+    .rows_affected();
 
     sqlx::query(
         r#"
@@ -582,6 +867,19 @@ async fn issue_credential(
     .execute(&mut *transaction)
     .await
     .map_err(database_error)?;
+
+    audit::record_event(
+        &mut transaction,
+        audit::LOCAL_ADMIN_ACTOR,
+        "agent_credential.issued",
+        &serde_json::json!({
+            "credential_id": &credential_id,
+            "machine_id": &machine_id,
+            "previous_credentials_revoked": revoked_count,
+        }),
+    )
+    .await
+    .map_err(audit_error)?;
 
     transaction.commit().await.map_err(database_error)?;
 
