@@ -1,4 +1,5 @@
-﻿use crate::diagnostics::{check_tcp_connection, query_windows_service_state};
+use crate::diagnostics::{check_tcp_connection, query_windows_service_state};
+use crate::subprocess::{run_with_timeout, ProcessError};
 use benchcheck_core::{
     CheckDefinition, CheckKind, CheckResult, CheckStatus, MachineInfo, Profile, PythonPackage,
 };
@@ -7,11 +8,10 @@ use std::env;
 use std::ffi::OsString;
 use std::fs;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sysinfo::Disks;
-use wait_timeout::ChildExt;
 
 const COMMAND_TIMEOUT_SECONDS: u64 = 15;
 const GIB_BYTES: f64 = 1024.0 * 1024.0 * 1024.0;
@@ -632,7 +632,6 @@ public class BenchCheckProbe {
 
 // ==================================================
 // CONTROLLED PROCESS EXECUTION WITH TIMEOUT
-// NOTE: Pipe draining is addressed in a later step.
 // ==================================================
 
 fn execute_command(
@@ -640,38 +639,20 @@ fn execute_command(
     arguments: &[OsString],
     timeout_seconds: u64,
 ) -> Result<String, String> {
-    let mut child = Command::new(program)
-        .args(arguments)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| format!("Could not start {}: {}", program, error))?;
-
-    let status = match child.wait_timeout(Duration::from_secs(timeout_seconds)) {
-        Ok(Some(status)) => status,
-
-        Ok(None) => {
-            let _ = child.kill();
-            let _ = child.wait();
-
-            return Err(format!(
-                "{} timed out after {} seconds.",
-                program, timeout_seconds
-            ));
+    let output = run_with_timeout(
+        Command::new(program).args(arguments),
+        Duration::from_secs(timeout_seconds),
+    )
+    .map_err(|error| match error {
+        ProcessError::Spawn(error) => format!("Could not start {}: {}", program, error),
+        ProcessError::Wait(error) => format!("Could not wait for {}: {}", program, error),
+        ProcessError::Timeout => {
+            format!("{} timed out after {} seconds.", program, timeout_seconds)
         }
-
-        Err(error) => {
-            let _ = child.kill();
-            let _ = child.wait();
-
-            return Err(format!("Could not wait for {}: {}", program, error));
-        }
-    };
-
-    let output = child
-        .wait_with_output()
-        .map_err(|error| error.to_string())?;
+        ProcessError::Read(error) => format!("Could not read output from {}: {}", program, error),
+        ProcessError::ReaderPanicked => format!("Could not read output from {}.", program),
+    })?;
+    let status = output.status;
 
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
 

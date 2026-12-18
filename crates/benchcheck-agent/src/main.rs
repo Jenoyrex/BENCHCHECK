@@ -1,6 +1,7 @@
 mod collector;
 mod diagnostics;
 mod runner;
+mod subprocess;
 
 use anyhow::{bail, Context, Result};
 

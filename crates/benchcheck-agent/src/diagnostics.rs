@@ -1,8 +1,7 @@
+use crate::subprocess::{run_with_timeout, ProcessError};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::{Duration, Instant};
-
-use wait_timeout::ChildExt;
 
 // ==================================================
 // TCP CONNECTIVITY
@@ -105,35 +104,18 @@ pub fn query_windows_service_state(service_name: &str) -> Result<String, String>
     }
 
     // Execute sc.exe directly, without invoking a shell.
-    let mut child = Command::new("sc.exe")
-        .args(["query", service_name])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| format!("Could not start sc.exe: {}", error))?;
-
-    let status = match child.wait_timeout(Duration::from_secs(10)) {
-        Ok(Some(status)) => status,
-
-        Ok(None) => {
-            let _ = child.kill();
-            let _ = child.wait();
-
-            return Err("Windows service query timed out.".to_string());
-        }
-
-        Err(error) => {
-            let _ = child.kill();
-            let _ = child.wait();
-
-            return Err(format!("Windows service query failed: {}", error));
-        }
-    };
-
-    let output = child
-        .wait_with_output()
-        .map_err(|error| error.to_string())?;
+    let output = run_with_timeout(
+        Command::new("sc.exe").args(["query", service_name]),
+        Duration::from_secs(10),
+    )
+    .map_err(|error| match error {
+        ProcessError::Spawn(error) => format!("Could not start sc.exe: {}", error),
+        ProcessError::Wait(error) => format!("Windows service query failed: {}", error),
+        ProcessError::Timeout => "Windows service query timed out.".to_string(),
+        ProcessError::Read(error) => format!("Could not read service query output: {}", error),
+        ProcessError::ReaderPanicked => "Could not read service query output.".to_string(),
+    })?;
+    let status = output.status;
 
     if !status.success() {
         let detail = String::from_utf8_lossy(&output.stderr);
