@@ -22,6 +22,7 @@ use models::*;
 use serde_json;
 
 use sha2::{Digest, Sha256};
+use std::fmt;
 
 use sqlx::SqlitePool;
 
@@ -31,6 +32,63 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use uuid::Uuid;
+
+const AGENT_TOKEN_BYTES: usize = 32;
+
+#[derive(Debug)]
+struct TokenGenerationError;
+
+impl fmt::Display for TokenGenerationError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("secure token generation failed")
+    }
+}
+
+fn generate_agent_token() -> Result<String, TokenGenerationError> {
+    generate_agent_token_with(getrandom::fill)
+}
+
+fn generate_agent_token_with<E>(
+    fill_random: impl FnOnce(&mut [u8]) -> Result<(), E>,
+) -> Result<String, TokenGenerationError> {
+    let mut bytes = [0_u8; AGENT_TOKEN_BYTES];
+    fill_random(&mut bytes).map_err(|_| TokenGenerationError)?;
+    let mut token = String::with_capacity(AGENT_TOKEN_BYTES * 2);
+    for byte in bytes {
+        use std::fmt::Write;
+        write!(&mut token, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    Ok(token)
+}
+
+#[cfg(test)]
+mod credential_token_tests {
+    use super::{generate_agent_token, generate_agent_token_with, AGENT_TOKEN_BYTES};
+
+    #[test]
+    fn generated_token_is_64_lowercase_hex_characters_decoding_to_32_bytes() {
+        let token = generate_agent_token().expect("OS random generator should be available");
+
+        assert_eq!(token.len(), 64);
+        assert!(token
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)));
+        let decoded: Vec<u8> = (0..token.len())
+            .step_by(2)
+            .map(|index| u8::from_str_radix(&token[index..index + 2], 16).unwrap())
+            .collect();
+        assert_eq!(decoded.len(), AGENT_TOKEN_BYTES);
+    }
+
+    #[test]
+    fn random_source_failure_returns_generic_error_without_sensitive_details() {
+        let result = generate_agent_token_with(|_| Err("sensitive source detail"));
+
+        let error = result.expect_err("random source failure must fail generation");
+        assert_eq!(error.to_string(), "secure token generation failed");
+        assert!(!error.to_string().contains("sensitive source detail"));
+    }
+}
 
 // ==================================================
 // APPLICATION STATE
@@ -474,9 +532,12 @@ async fn issue_credential(
 
     let timestamp = now_unix_seconds()?;
 
-    // Two independent UUID v4 values form a 64-character
-    // high-entropy bearer token.
-    let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let token = generate_agent_token().map_err(|_| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Credential generation failed.".to_string(),
+        )
+    })?;
 
     // Store only a SHA-256 digest, never the raw token.
     let token_hash = Sha256::digest(token.as_bytes()).to_vec();
