@@ -285,15 +285,41 @@ pub struct CheckResultResponse {
     pub message: String,
 }
 
-#[derive(Debug, Serialize, sqlx::FromRow)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectivityStatus {
+    Online,
+    Stale,
+    Offline,
+    NotYetConnected,
+}
+
+impl ConnectivityStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Online => "online",
+            Self::Stale => "stale",
+            Self::Offline => "offline",
+            Self::NotYetConnected => "not_yet_connected",
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
 pub struct MachineReadinessResponse {
     pub machine_id: String,
     pub hostname: String,
     pub operating_system: String,
-    pub readiness: Option<String>,
+    pub connectivity_status: ConnectivityStatus,
+    pub last_agent_seen_unix_seconds: Option<i64>,
+    pub readiness: String,
+    pub diagnostic_readiness: Option<String>,
     pub latest_run_id: Option<String>,
     pub latest_profile_name: Option<String>,
     pub latest_generated_at_unix_seconds: Option<i64>,
+    pub latest_received_at_unix_seconds: Option<i64>,
+    pub diagnostic_stale: bool,
+    pub readiness_reason: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -312,5 +338,9 @@ pub struct LabReadinessResponse {
     pub blocked: i64,
     pub unknown: i64,
     pub not_yet_checked: i64,
+    pub stale: i64,
+    pub stale_diagnostics: i64,
+    pub offline: i64,
+    pub not_yet_connected: i64,
     pub machines: Vec<MachineReadinessResponse>,
 }

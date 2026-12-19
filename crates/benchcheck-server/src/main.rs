@@ -138,6 +138,13 @@ mod administrator_audit_tests {
             .unwrap()
     }
 
+    fn test_now() -> i64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+    }
+
     async fn event_details(pool: &SqlitePool, action: &str) -> serde_json::Value {
         let details: String =
             sqlx::query_scalar("SELECT details_json FROM audit_events WHERE action = ?")
@@ -206,6 +213,22 @@ mod administrator_audit_tests {
         )
         .await
         .unwrap_or_else(|_| panic!("machine registration should succeed"));
+        let agent_seen: Option<i64> = sqlx::query_scalar(
+            "SELECT last_agent_seen_unix_seconds FROM machines WHERE machine_id = ?",
+        )
+        .bind(&machine.machine_id)
+        .fetch_one(&database.pool)
+        .await
+        .unwrap();
+        assert_eq!(agent_seen, None);
+        let latest = get_machine_latest(State(database.state()), Path(machine.machine_id.clone()))
+            .await
+            .unwrap_or_else(|_| panic!("registered machine readiness should be available"));
+        assert_eq!(
+            latest.0.connectivity_status,
+            ConnectivityStatus::NotYetConnected
+        );
+        assert_eq!(latest.0.readiness, "not_yet_checked");
         let machine_details = event_details(&database.pool, "machine.registered").await;
         assert_eq!(machine_details["machine_id"], machine.machine_id);
         assert_eq!(machine_details["hostname"], "AUDIT-PC");
@@ -324,6 +347,253 @@ mod administrator_audit_tests {
 
         database.cleanup().await;
     }
+
+    fn python_profile() -> Profile {
+        Profile {
+            id: "connectivity-profile".to_string(),
+            name: "Connectivity Profile".to_string(),
+            version: 1,
+            checks: vec![CheckDefinition {
+                id: "python".to_string(),
+                name: "Python available".to_string(),
+                required: true,
+                kind: CheckKind::PythonAvailable,
+            }],
+        }
+    }
+
+    fn report(profile: &Profile, generated_at: u64) -> MachineReport {
+        MachineReport {
+            schema_version: REPORT_SCHEMA_VERSION,
+            agent_version: "test-agent".to_string(),
+            generated_at_unix_seconds: generated_at,
+            profile_id: profile.id.clone(),
+            profile_name: profile.name.clone(),
+            profile_version: profile.version,
+            machine: benchcheck_core::MachineInfo {
+                hostname: "REPORT-PC".to_string(),
+                operating_system: "windows".to_string(),
+                architecture: "x86_64".to_string(),
+                logical_cpu_count: 8,
+                total_memory_bytes: 16 * 1024 * 1024 * 1024,
+                available_memory_bytes: 4 * 1024 * 1024 * 1024,
+            },
+            readiness: ReadinessStatus::Ready,
+            results: vec![benchcheck_core::CheckResult {
+                id: "python".to_string(),
+                name: "Python available".to_string(),
+                required: true,
+                status: CheckStatus::Pass,
+                expected: "Python available".to_string(),
+                observed: "Python installed".to_string(),
+                message: "OK".to_string(),
+            }],
+        }
+    }
+
+    async fn register_report_profile(pool: &SqlitePool, profile: &Profile) {
+        sqlx::query(
+            "INSERT INTO profiles (profile_id, version, name, definition_json, created_at_unix_seconds) VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(&profile.id)
+        .bind(i64::from(profile.version))
+        .bind(&profile.name)
+        .bind(serde_json::to_string(profile).unwrap())
+        .bind(test_now())
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn accepted_authenticated_report_sets_central_communication_time() {
+        let database = TestDatabase::new().await;
+        add_machine(&database.pool, "report-machine").await;
+        let profile = python_profile();
+        register_report_profile(&database.pool, &profile).await;
+
+        let token = "a".repeat(64);
+        sqlx::query(
+            "INSERT INTO agent_credentials (credential_id, machine_id, token_hash, created_at_unix_seconds) VALUES (?, ?, ?, ?)",
+        )
+        .bind("report-credential")
+        .bind("report-machine")
+        .bind(Sha256::digest(token.as_bytes()).to_vec())
+        .bind(test_now())
+        .execute(&database.pool)
+        .await
+        .unwrap();
+
+        let before = test_now();
+        let mut headers = HeaderMap::new();
+        headers.insert(AUTHORIZATION, format!("Bearer {token}").parse().unwrap());
+        let generated_at = (before - 3600) as u64;
+        let (_, Json(response)) = submit_report(
+            State(database.state()),
+            headers,
+            Json(report(&profile, generated_at)),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("valid authenticated report should be accepted"));
+
+        let (last_seen, received, generated): (i64, i64, i64) = sqlx::query_as(
+            r#"SELECT m.last_agent_seen_unix_seconds, r.received_at_unix_seconds,
+                      r.generated_at_unix_seconds
+               FROM machines m JOIN check_runs r ON r.machine_id = m.machine_id
+               WHERE m.machine_id = ?"#,
+        )
+        .bind("report-machine")
+        .fetch_one(&database.pool)
+        .await
+        .unwrap();
+        assert_eq!(last_seen, response.received_at_unix_seconds);
+        assert_eq!(received, response.received_at_unix_seconds);
+        assert_eq!(generated, generated_at as i64);
+        assert!(received >= before);
+        assert_eq!(
+            connectivity_status(Some(last_seen), test_now()),
+            ConnectivityStatus::Online
+        );
+
+        database.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn invalid_bearer_token_does_not_update_agent_communication_time() {
+        let database = TestDatabase::new().await;
+        add_machine(&database.pool, "report-machine").await;
+        let profile = python_profile();
+        let mut headers = HeaderMap::new();
+        headers.insert(AUTHORIZATION, "Bearer invalid".parse().unwrap());
+
+        let result = submit_report(
+            State(database.state()),
+            headers,
+            Json(report(&profile, test_now() as u64)),
+        )
+        .await;
+
+        assert!(result.is_err());
+        let last_seen: Option<i64> = sqlx::query_scalar(
+            "SELECT last_agent_seen_unix_seconds FROM machines WHERE machine_id = ?",
+        )
+        .bind("report-machine")
+        .fetch_one(&database.pool)
+        .await
+        .unwrap();
+        assert_eq!(last_seen, None);
+
+        database.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn lab_aggregation_excludes_stale_offline_and_unconnected_machines() {
+        let database = TestDatabase::new().await;
+        let now = test_now();
+        for (lab_id, name) in [
+            ("lab-all-ready", "All Ready"),
+            ("lab-mixed", "Mixed"),
+            ("lab-empty", "Empty"),
+        ] {
+            sqlx::query(
+                "INSERT INTO labs (lab_id, name, created_at_unix_seconds) VALUES (?, ?, ?)",
+            )
+            .bind(lab_id)
+            .bind(name)
+            .bind(now)
+            .execute(&database.pool)
+            .await
+            .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO profiles (profile_id, version, name, definition_json, created_at_unix_seconds) VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind("lab-profile")
+        .bind(1_i64)
+        .bind("Lab Profile")
+        .bind("{}")
+        .bind(now)
+        .execute(&database.pool)
+        .await
+        .unwrap();
+
+        let machine_specs = [
+            ("machine-ready", "lab-all-ready", Some(now - 10), true),
+            ("machine-mixed-ready", "lab-mixed", Some(now - 10), true),
+            ("machine-stale", "lab-mixed", Some(now - 600), true),
+            ("machine-offline", "lab-mixed", Some(now - 1900), true),
+            ("machine-never", "lab-mixed", None, true),
+            ("machine-unchecked", "lab-mixed", None, false),
+        ];
+        for (machine_id, lab_id, last_seen, has_run) in machine_specs {
+            sqlx::query(
+                r#"INSERT INTO machines (
+                    machine_id, lab_id, hostname, operating_system, architecture,
+                    logical_cpu_count, total_memory_bytes,
+                    first_seen_unix_seconds, last_seen_unix_seconds,
+                    last_agent_seen_unix_seconds
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
+            )
+            .bind(machine_id)
+            .bind(lab_id)
+            .bind(machine_id)
+            .bind("windows")
+            .bind("x86_64")
+            .bind(8_i64)
+            .bind(16_i64 * 1024 * 1024 * 1024)
+            .bind(now)
+            .bind(now)
+            .bind(last_seen)
+            .execute(&database.pool)
+            .await
+            .unwrap();
+            if has_run {
+                sqlx::query(
+                    r#"INSERT INTO check_runs (
+                        run_id, machine_id, profile_id, profile_version, readiness,
+                        generated_at_unix_seconds, received_at_unix_seconds
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)"#,
+                )
+                .bind(format!("run-{machine_id}"))
+                .bind(machine_id)
+                .bind("lab-profile")
+                .bind(1_i64)
+                .bind("ready")
+                .bind(now - 100_000)
+                .bind(now - 20)
+                .execute(&database.pool)
+                .await
+                .unwrap();
+            }
+        }
+
+        let ready_lab = lab_readiness(State(database.state()), Path("lab-all-ready".to_string()))
+            .await
+            .unwrap_or_else(|_| panic!("ready lab lookup should succeed"))
+            .0;
+        assert_eq!(ready_lab.ready, 1);
+        assert_eq!(ready_lab.total_machines, 1);
+
+        let mixed_lab = lab_readiness(State(database.state()), Path("lab-mixed".to_string()))
+            .await
+            .unwrap_or_else(|_| panic!("mixed lab lookup should succeed"))
+            .0;
+        assert_eq!(mixed_lab.ready, 1);
+        assert_eq!(mixed_lab.stale, 1);
+        assert_eq!(mixed_lab.offline, 1);
+        assert_eq!(mixed_lab.not_yet_connected, 2);
+        assert_eq!(mixed_lab.not_yet_checked, 1);
+        assert_eq!(mixed_lab.total_machines, 5);
+
+        let empty_lab = lab_readiness(State(database.state()), Path("lab-empty".to_string()))
+            .await
+            .unwrap_or_else(|_| panic!("empty lab lookup should succeed"))
+            .0;
+        assert_eq!(empty_lab.total_machines, 0);
+        assert_eq!(empty_lab.ready, 0);
+
+        database.cleanup().await;
+    }
 }
 
 // ==================================================
@@ -388,6 +658,191 @@ fn now_unix_seconds() -> Result<i64, ApiError> {
             "Timestamp out of range.".to_string(),
         )
     })
+}
+
+// These are communication freshness windows, not a live connection signal.
+// Agents currently communicate only when they upload a diagnostic report.
+const ONLINE_FRESHNESS_SECONDS: i64 = 5 * 60;
+const OFFLINE_GRACE_SECONDS: i64 = 30 * 60;
+const DIAGNOSTIC_FRESHNESS_SECONDS: i64 = 24 * 60 * 60;
+
+#[derive(sqlx::FromRow)]
+struct MachineReadinessRecord {
+    machine_id: String,
+    hostname: String,
+    operating_system: String,
+    last_agent_seen_unix_seconds: Option<i64>,
+    diagnostic_readiness: Option<String>,
+    latest_run_id: Option<String>,
+    latest_profile_name: Option<String>,
+    latest_generated_at_unix_seconds: Option<i64>,
+    latest_received_at_unix_seconds: Option<i64>,
+}
+
+fn connectivity_status(last_seen: Option<i64>, now: i64) -> ConnectivityStatus {
+    let Some(last_seen) = last_seen else {
+        return ConnectivityStatus::NotYetConnected;
+    };
+
+    let age = now.saturating_sub(last_seen);
+    if age <= ONLINE_FRESHNESS_SECONDS {
+        ConnectivityStatus::Online
+    } else if age <= OFFLINE_GRACE_SECONDS {
+        ConnectivityStatus::Stale
+    } else {
+        ConnectivityStatus::Offline
+    }
+}
+
+fn machine_readiness_response(
+    record: MachineReadinessRecord,
+    now: i64,
+) -> MachineReadinessResponse {
+    let connectivity_status = connectivity_status(record.last_agent_seen_unix_seconds, now);
+    let diagnostic_stale = record
+        .latest_received_at_unix_seconds
+        .is_some_and(|received| now.saturating_sub(received) > DIAGNOSTIC_FRESHNESS_SECONDS);
+
+    let (readiness, readiness_reason) = if record.diagnostic_readiness.is_none() {
+        (
+            "not_yet_checked".to_string(),
+            Some("no_diagnostic_history".to_string()),
+        )
+    } else if diagnostic_stale {
+        (
+            "stale".to_string(),
+            Some("diagnostic_results_stale".to_string()),
+        )
+    } else if connectivity_status != ConnectivityStatus::Online {
+        (
+            connectivity_status.as_str().to_string(),
+            Some(format!("agent_{}", connectivity_status.as_str())),
+        )
+    } else {
+        let diagnostic = record.diagnostic_readiness.as_deref().unwrap_or("unknown");
+        let reason = match diagnostic {
+            "ready" => None,
+            "needs_attention" => Some("diagnostics_need_attention".to_string()),
+            "blocked" => Some("diagnostics_blocked".to_string()),
+            _ => Some("diagnostic_readiness_unknown".to_string()),
+        };
+        (diagnostic.to_string(), reason)
+    };
+
+    MachineReadinessResponse {
+        machine_id: record.machine_id,
+        hostname: record.hostname,
+        operating_system: record.operating_system,
+        connectivity_status,
+        last_agent_seen_unix_seconds: record.last_agent_seen_unix_seconds,
+        readiness,
+        diagnostic_readiness: record.diagnostic_readiness,
+        latest_run_id: record.latest_run_id,
+        latest_profile_name: record.latest_profile_name,
+        latest_generated_at_unix_seconds: record.latest_generated_at_unix_seconds,
+        latest_received_at_unix_seconds: record.latest_received_at_unix_seconds,
+        diagnostic_stale,
+        readiness_reason,
+    }
+}
+
+#[cfg(test)]
+mod connectivity_state_tests {
+    use super::*;
+
+    fn record(
+        last_agent_seen_unix_seconds: Option<i64>,
+        diagnostic_readiness: Option<&str>,
+        latest_received_at_unix_seconds: Option<i64>,
+    ) -> MachineReadinessRecord {
+        MachineReadinessRecord {
+            machine_id: "machine-test".to_string(),
+            hostname: "TEST-PC".to_string(),
+            operating_system: "windows".to_string(),
+            last_agent_seen_unix_seconds,
+            diagnostic_readiness: diagnostic_readiness.map(str::to_string),
+            latest_run_id: latest_received_at_unix_seconds.map(|_| "run-test".to_string()),
+            latest_profile_name: latest_received_at_unix_seconds.map(|_| "Test".to_string()),
+            latest_generated_at_unix_seconds: latest_received_at_unix_seconds
+                .map(|timestamp| timestamp - 100_000),
+            latest_received_at_unix_seconds,
+        }
+    }
+
+    #[test]
+    fn classifies_connectivity_thresholds_and_null_timestamp() {
+        let now = 100_000;
+        assert_eq!(
+            connectivity_status(Some(now - ONLINE_FRESHNESS_SECONDS), now),
+            ConnectivityStatus::Online
+        );
+        assert_eq!(
+            connectivity_status(Some(now - ONLINE_FRESHNESS_SECONDS - 1), now),
+            ConnectivityStatus::Stale
+        );
+        assert_eq!(
+            connectivity_status(Some(now - OFFLINE_GRACE_SECONDS - 1), now),
+            ConnectivityStatus::Offline
+        );
+        assert_eq!(
+            connectivity_status(None, now),
+            ConnectivityStatus::NotYetConnected
+        );
+    }
+
+    #[test]
+    fn readiness_requires_fresh_diagnostics_and_online_agent() {
+        let now = 100_000;
+        let online = Some(now - 30);
+        let fresh = Some(now - 60);
+
+        let ready = machine_readiness_response(record(online, Some("ready"), fresh), now);
+        assert_eq!(ready.readiness, "ready");
+        assert_eq!(ready.diagnostic_readiness.as_deref(), Some("ready"));
+        assert!(!ready.diagnostic_stale);
+
+        let no_history = machine_readiness_response(record(online, None, None), now);
+        assert_eq!(no_history.readiness, "not_yet_checked");
+        assert_eq!(
+            no_history.readiness_reason.as_deref(),
+            Some("no_diagnostic_history")
+        );
+
+        let stale_run = machine_readiness_response(
+            record(
+                online,
+                Some("ready"),
+                Some(now - DIAGNOSTIC_FRESHNESS_SECONDS - 1),
+            ),
+            now,
+        );
+        assert_eq!(stale_run.readiness, "stale");
+        assert_eq!(stale_run.diagnostic_readiness.as_deref(), Some("ready"));
+        assert!(stale_run.diagnostic_stale);
+
+        let attention =
+            machine_readiness_response(record(online, Some("needs_attention"), fresh), now);
+        assert_eq!(attention.readiness, "needs_attention");
+
+        let blocked = machine_readiness_response(record(online, Some("blocked"), fresh), now);
+        assert_eq!(blocked.readiness, "blocked");
+    }
+
+    #[test]
+    fn non_online_connectivity_never_yields_ready() {
+        let now = 100_000;
+        let received = Some(now - 60);
+        for (last_seen, expected) in [
+            (Some(now - ONLINE_FRESHNESS_SECONDS - 1), "stale"),
+            (Some(now - OFFLINE_GRACE_SECONDS - 1), "offline"),
+            (None, "not_yet_connected"),
+        ] {
+            let result =
+                machine_readiness_response(record(last_seen, Some("ready"), received), now);
+            assert_eq!(result.readiness, expected);
+            assert_eq!(result.diagnostic_readiness.as_deref(), Some("ready"));
+        }
+    }
 }
 
 // ==================================================
@@ -1135,7 +1590,8 @@ async fn submit_report(
             logical_cpu_count = ?,
             total_memory_bytes = ?,
             last_seen_unix_seconds =
-                MAX(last_seen_unix_seconds, ?)
+                MAX(last_seen_unix_seconds, ?),
+            last_agent_seen_unix_seconds = ?
         WHERE machine_id = ?
         "#,
     )
@@ -1144,6 +1600,7 @@ async fn submit_report(
     .bind(&report.machine.architecture)
     .bind(logical_cpu_count)
     .bind(total_memory_bytes)
+    .bind(timestamp)
     .bind(timestamp)
     .bind(&machine_id)
     .execute(&mut *transaction)
@@ -1360,17 +1817,19 @@ async fn get_machine_latest(
     State(state): State<AppState>,
     Path(machine_id): Path<String>,
 ) -> Result<Json<MachineReadinessResponse>, ApiError> {
-    let machine = sqlx::query_as::<_, MachineReadinessResponse>(
+    let machine = sqlx::query_as::<_, MachineReadinessRecord>(
         r#"
         SELECT
             m.machine_id,
             m.hostname,
             m.operating_system,
-            cr.readiness,
+            m.last_agent_seen_unix_seconds,
+            cr.readiness AS diagnostic_readiness,
             cr.run_id AS latest_run_id,
             p.name AS latest_profile_name,
             cr.generated_at_unix_seconds
-                AS latest_generated_at_unix_seconds
+                AS latest_generated_at_unix_seconds,
+            cr.received_at_unix_seconds AS latest_received_at_unix_seconds
         FROM machines m
         LEFT JOIN check_runs cr
             ON cr.run_id = (
@@ -1378,8 +1837,8 @@ async fn get_machine_latest(
                 FROM check_runs r
                 WHERE r.machine_id = m.machine_id
                 ORDER BY
-                    r.generated_at_unix_seconds DESC,
                     r.received_at_unix_seconds DESC,
+                    r.generated_at_unix_seconds DESC,
                     r.run_id DESC
                 LIMIT 1
             )
@@ -1395,7 +1854,10 @@ async fn get_machine_latest(
     .map_err(database_error)?
     .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "Machine not found.".to_string()))?;
 
-    Ok(Json(machine))
+    Ok(Json(machine_readiness_response(
+        machine,
+        now_unix_seconds()?,
+    )))
 }
 
 // ==================================================
@@ -1416,17 +1878,20 @@ async fn lab_readiness(
     let lab_name = lab_name
         .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "Laboratory not found.".to_string()))?;
 
-    let machines = sqlx::query_as::<_, MachineReadinessResponse>(
+    let now = now_unix_seconds()?;
+    let records = sqlx::query_as::<_, MachineReadinessRecord>(
         r#"
         SELECT
             m.machine_id,
             m.hostname,
             m.operating_system,
-            cr.readiness,
+            m.last_agent_seen_unix_seconds,
+            cr.readiness AS diagnostic_readiness,
             cr.run_id AS latest_run_id,
             p.name AS latest_profile_name,
             cr.generated_at_unix_seconds
-                AS latest_generated_at_unix_seconds
+                AS latest_generated_at_unix_seconds,
+            cr.received_at_unix_seconds AS latest_received_at_unix_seconds
         FROM machines m
         LEFT JOIN check_runs cr
             ON cr.run_id = (
@@ -1434,8 +1899,8 @@ async fn lab_readiness(
                 FROM check_runs r
                 WHERE r.machine_id = m.machine_id
                 ORDER BY
-                    r.generated_at_unix_seconds DESC,
                     r.received_at_unix_seconds DESC,
+                    r.generated_at_unix_seconds DESC,
                     r.run_id DESC
                 LIMIT 1
             )
@@ -1450,6 +1915,10 @@ async fn lab_readiness(
     .fetch_all(&state.pool)
     .await
     .map_err(database_error)?;
+    let machines: Vec<_> = records
+        .into_iter()
+        .map(|record| machine_readiness_response(record, now))
+        .collect();
 
     let total_machines = i64::try_from(machines.len()).map_err(|_| {
         ApiError(
@@ -1463,15 +1932,28 @@ async fn lab_readiness(
     let mut blocked = 0_i64;
     let mut unknown = 0_i64;
     let mut not_yet_checked = 0_i64;
+    let mut stale = 0_i64;
+    let mut stale_diagnostics = 0_i64;
+    let mut offline = 0_i64;
+    let mut not_yet_connected = 0_i64;
 
     for machine in &machines {
-        match machine.readiness.as_deref() {
-            Some("ready") => ready += 1,
-            Some("needs_attention") => needs_attention += 1,
-            Some("blocked") => blocked += 1,
-            Some("unknown") => unknown += 1,
-            Some(_) => unknown += 1,
-            None => not_yet_checked += 1,
+        match machine.readiness.as_str() {
+            "ready" => ready += 1,
+            "needs_attention" => needs_attention += 1,
+            "blocked" => blocked += 1,
+            "unknown" => unknown += 1,
+            "not_yet_checked" => not_yet_checked += 1,
+            _ => {}
+        }
+        match machine.connectivity_status {
+            ConnectivityStatus::Online => {}
+            ConnectivityStatus::Stale => stale += 1,
+            ConnectivityStatus::Offline => offline += 1,
+            ConnectivityStatus::NotYetConnected => not_yet_connected += 1,
+        }
+        if machine.diagnostic_stale {
+            stale_diagnostics += 1;
         }
     }
 
@@ -1484,6 +1966,10 @@ async fn lab_readiness(
         blocked,
         unknown,
         not_yet_checked,
+        stale,
+        stale_diagnostics,
+        offline,
+        not_yet_connected,
         machines,
     }))
 }

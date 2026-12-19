@@ -273,7 +273,7 @@ mod tests {
             .unwrap();
             assert_eq!(exists, 1, "missing table {table}");
         }
-        assert_eq!(migration_count(&pool).await, 1);
+        assert_eq!(migration_count(&pool).await, 2);
 
         pool.close().await;
         database.remove().await;
@@ -302,7 +302,7 @@ mod tests {
 
         assert_eq!(name, "Existing Lab");
         assert_eq!(created_at, 123);
-        assert_eq!(migration_count(&pool).await, 1);
+        assert_eq!(migration_count(&pool).await, 2);
 
         pool.close().await;
         database.remove().await;
@@ -426,7 +426,15 @@ mod tests {
                 .unwrap();
 
         assert_eq!(preserved, 456);
-        assert_eq!(migration_count(&pool).await, 1);
+        assert_eq!(migration_count(&pool).await, 2);
+        let agent_seen: Option<i64> = sqlx::query_scalar(
+            "SELECT last_agent_seen_unix_seconds FROM machines WHERE machine_id = ?",
+        )
+        .bind("legacy-machine")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(agent_seen, None);
         for (table, query) in [
             ("machines", "SELECT COUNT(*) FROM machines"),
             ("profiles", "SELECT COUNT(*) FROM profiles"),
@@ -457,6 +465,98 @@ mod tests {
         pool.close().await;
 
         assert!(connect_and_initialize(&database.path).await.is_err());
+        database.remove().await;
+    }
+
+    #[tokio::test]
+    async fn upgrades_previously_migrated_database_and_preserves_credentials() {
+        let database = TestDatabase::new();
+        let pool = create_legacy_schema(&database.path).await;
+        sqlx::query(
+            r#"INSERT INTO machines (
+                machine_id, lab_id, hostname, operating_system, architecture,
+                logical_cpu_count, total_memory_bytes,
+                first_seen_unix_seconds, last_seen_unix_seconds
+            ) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?)"#,
+        )
+        .bind("migrated-machine")
+        .bind("MIGRATED-PC")
+        .bind("windows")
+        .bind("x86_64")
+        .bind(8_i64)
+        .bind(16_i64 * 1024 * 1024 * 1024)
+        .bind(100_i64)
+        .bind(100_i64)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO agent_credentials (credential_id, machine_id, token_hash, created_at_unix_seconds) VALUES (?, ?, ?, ?)",
+        )
+        .bind("preserved-credential")
+        .bind("migrated-machine")
+        .bind(vec![9_u8; 32])
+        .bind(100_i64)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::raw_sql(
+            r#"CREATE TABLE _sqlx_migrations (
+                version BIGINT PRIMARY KEY,
+                description TEXT NOT NULL,
+                installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                success BOOLEAN NOT NULL,
+                checksum BLOB NOT NULL,
+                execution_time BIGINT NOT NULL
+            )"#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let migration = MIGRATOR
+            .iter()
+            .find(|migration| migration.version == 1)
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(migration.version)
+        .bind(migration.description.as_ref())
+        .bind(true)
+        .bind(migration.checksum.as_ref())
+        .bind(1_i64)
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+
+        let pool = connect_and_initialize(&database.path).await.unwrap();
+        let machine_id: String =
+            sqlx::query_scalar("SELECT machine_id FROM machines WHERE machine_id = ?")
+                .bind("migrated-machine")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let credential_id: String = sqlx::query_scalar(
+            "SELECT credential_id FROM agent_credentials WHERE credential_id = ?",
+        )
+        .bind("preserved-credential")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let column_exists: i64 = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('machines') WHERE name = 'last_agent_seen_unix_seconds')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        assert_eq!(machine_id, "migrated-machine");
+        assert_eq!(credential_id, "preserved-credential");
+        assert_eq!(column_exists, 1);
+        assert_eq!(migration_count(&pool).await, 2);
+
+        pool.close().await;
         database.remove().await;
     }
 
