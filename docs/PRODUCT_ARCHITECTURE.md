@@ -1,142 +1,37 @@
 # BENCHCHECK Product Architecture
 
-**Status:** Accepted product direction  
-**Updated:** 2026-12-04
+**Implementation status:** Local development implementation with a TLS-protected Agent listener available when configured; LAN pilot deployment remains blocked on services, installers, dashboard hosting and live network acceptance.
 
-## Product purpose
+## Product purpose and outcomes
 
-BENCHCHECK verifies whether college laboratory workstations are ready
-to perform their required practical work.
+BENCHCHECK is an intelligent college computer-lab management and workstation-readiness platform. It helps administrators and faculty understand whether lab workstations meet explicitly configured practical requirements. It is not a remote desktop or general-purpose remote administration product.
 
-It is an evidence-based readiness platform, not a remote-control
-or employee-monitoring product.
+The six product outcomes are centralized lab management, approved Agent enrollment and lifecycle, continuous monitoring, evidence-based readiness, automated reporting, and a secure/installable college deployment. The current implementation is partial against those outcomes; see [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md) for the evidence and gaps.
 
-## Two separate applications
+Agents may run only allowlisted typed diagnostics. Do not add arbitrary shell/PowerShell execution, remote desktop, unrestricted file transfer, or silent software installation. Requirements must be explicitly configured; no supplied syllabus is automatically interpreted.
 
-### BENCHCHECK Central
+## Components and data flow
 
-Installed on the designated administrator PC.
+- **Central API:** Rust, Axum 0.8, Tokio, SQLx, and SQLite. It owns lab/profile configuration, enrollment state, agent credentials, scan leases, reports, and audit events.
+- **Dashboard:** React, TypeScript, Vite, Tailwind. Development Vite serves at loopback port 5173 and proxies API requests to Central on loopback port 8080.
+- **Agent:** Rust CLI supporting manual `scan`, report `upload`, interactive `enroll`, protected `status`, and foreground `run` mode. Agent runs only typed checks defined in `benchcheck-core`.
 
-- Opens directly into the local administrator console.
-- Manages laboratories and connected workstations.
-- Generates short-lived workstation pairing codes.
-- Uploads and manages syllabus documents.
-- Extracts candidate practical requirements for review.
-- Lets administrators enable, disable and configure supported checks.
-- Dispatches approved diagnostic jobs.
-- Stores reports, history and audit events locally.
-- Displays laboratory readiness and analysis.
+Enrollment flow: Admin creates a short-lived code; Central stores SHA-256 only. Agent posts inventory; a conditional update consumes the code in a transaction and creates a pending row with a separate polling-token hash. Admin approval assigns a lab, creates the machine and credential, and transactionally records audit events. The credential delivery copy is protected with current-user Windows DPAPI until the Agent's authenticated heartbeat acknowledges receipt. Central stores the normal credential verifier as SHA-256.
 
-There is no mandatory BENCHCHECK username/password login screen.
-The designated Windows user account is the local administrative
-access boundary.
+Approved lab profiles refer to immutable `(profile_id, version)` records. Scan jobs reference an exact profile version. An authenticated Agent claims a job for its own machine using a conditional update and bounded lease. The job report and job completion are committed with the report data in one transaction.
 
-Administrative API routes must accept local loopback requests only.
+## Trust boundaries
 
-### BENCHCHECK Agent
+- Administrator listener: `127.0.0.1:8080`, admin routes only. Each admin route validates the peer socket, Host authority, and `X-Benchcheck-Request: 1`.
+- Agent listener: configurable by `BENCHCHECK_AGENT_BIND`, Agent routes only. Loopback defaults to HTTP for local development; non-loopback binds require a Rustls certificate chain and PKCS#8 key via `BENCHCHECK_AGENT_TLS_CERT_PATH` and `BENCHCHECK_AGENT_TLS_KEY_PATH`. A 256 KiB JSON body limit and 30-second handler timeout are configured; enrollment is limited to 10 attempts per peer per minute in process memory.
+- No route accepts arbitrary commands or binaries. Agent diagnostic requests are `Profile` values containing the supported `CheckKind` enum.
 
-Installed separately on each workstation.
+Connectivity uses authenticated heartbeat/report receipt time (online ≤5 minutes, stale ≤30 minutes, then offline). Diagnostic freshness is independent (24 hours). A machine cannot be represented as Ready if it has no diagnostic history, stale evidence, or non-online connectivity.
 
-- Accepts the Central address and a one-time pairing code.
-- Connects to Central through the college LAN.
-- Receives its own unique machine credential after approval.
-- Retrieves approved diagnostic jobs.
-- Runs supported checks locally.
-- Sends structured diagnostic reports to Central.
+## Database
 
-Agents must not expose remote desktop, arbitrary shell commands,
-remote PowerShell, software installation or file deletion.
+SQLx migrations 0001–0008 define core lab/report storage, communication timestamp, enrollment records, lab profile assignment and scan jobs, Agent metadata, encrypted credential-delivery storage, soft machine decommissioning, and soft lab archiving. New migrations are forward-only. Legacy schema validation remains in `db.rs` before initial migration adoption. Machine decommissioning and lab archiving cancel affected work while preserving historical reports.
 
-## Pairing workflow
+## Not implemented
 
-1. Central generates a short-lived, single-use enrollment code.
-2. The administrator enters the Central address and code in Agent.
-3. Central validates the code and records the workstation as pending.
-4. The administrator reviews and approves the workstation.
-5. Central provisions a unique machine credential.
-6. The enrollment code is invalidated.
-
-Enrollment codes are not permanent machine credentials.
-
-## Connectivity
-
-- Central and Agents communicate over the private college LAN.
-- Normal operations must not require public internet access.
-- Agent connections are authenticated using machine-specific credentials.
-- Agent-to-Central communication must use HTTPS before LAN release.
-- Administrative API endpoints are local-only.
-- GitHub is used for downloads, source code and updates, not normal
-  diagnostic traffic or report storage.
-
-## Syllabus-driven diagnostics
-
-Central accepts syllabus documents for local processing.
-
-The workflow is:
-
-1. Administrator uploads a syllabus.
-2. Central extracts readable text and candidate requirements.
-3. The administrator reviews and edits the extracted requirements.
-4. Each approved requirement is mapped to an explicitly supported
-   diagnostic check.
-5. The administrator chooses required/optional status and thresholds.
-6. Central versions the resulting diagnostic profile.
-7. Agents run only the approved profile.
-
-Syllabus text must never be treated as executable code or arbitrary
-diagnostic instructions. Unsupported requirements must be marked
-manual or unsupported, not falsely reported as passed.
-
-## Diagnostic evidence
-
-Every diagnostic result must include expected value, observed value,
-status and explanatory message.
-
-Readiness states:
-- Ready
-- Needs attention
-- Blocked
-- Unknown
-
-Connectivity state is separate from readiness:
-- Online
-- Offline
-- Stale
-- Not yet connected
-
-An offline machine must never automatically be labelled Ready.
-
-## Security boundaries
-
-- Local administrative APIs accept loopback connections only.
-- Agent endpoints use machine-specific credentials.
-- Pairing codes expire and are single-use.
-- Credentials are stored as hashes centrally wherever possible.
-- Raw credentials must not appear in reports or ordinary logs.
-- Agent jobs are typed, predefined and auditable.
-- Network deployment requires HTTPS and private-network restrictions.
-- Local Windows account access protects the Central console.
-
-## UI direction
-
-The Central interface is a professional laboratory operations console.
-
-- Dense but readable data tables.
-- Clear readiness states and evidence.
-- Strong typography and restrained color.
-- No generic gradient-heavy AI landing page styling.
-- No decorative charts or unnecessary animation.
-- Use shadcn/ui for foundational components.
-- Use Motion Primitives for restrained transitions.
-- Use React Bits only where a component has a clear functional purpose
-  and compatible licensing.
-
-## Release direction
-
-One GitHub repository, two separately downloadable applications:
-
-- BENCHCHECK-Central-Setup-x64.exe
-- BENCHCHECK-Agent-Setup-x64.msi
-
-Installers, enrollment, LAN job dispatch and background service
-capabilities remain planned until implemented and tested.
+Profiles can be inspected and published as the next immutable version; typed parameters and thresholds are validated. Machine job status/cancellation, lab rename/archive, filtered CSV export and daily report-count trends are available. Agent clients can add a PEM CA with `BENCHCHECK_CA_CERT_PATH` and validate HTTPS hostnames and expiry through reqwest/Rustls. No Central installer, Agent installer, Windows service wrapper, automated backup/restore, automatic update system, syllabus parser or structured subject metadata exists yet. See deployment and status documents before planning a college deployment.

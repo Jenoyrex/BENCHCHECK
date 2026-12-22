@@ -16,6 +16,7 @@ import {
   Cpu,
   HardDrive,
   History,
+  KeyRound,
   LayoutDashboard,
   Menu,
   Monitor,
@@ -30,14 +31,10 @@ import {
 // TYPES
 // ==================================================
 
-type View = 'overview' | 'laboratories' | 'machines' | 'profiles'
+type View = 'overview' | 'laboratories' | 'machines' | 'profiles' | 'enrollment'
 
-type Readiness =
-  | 'ready'
-  | 'needs_attention'
-  | 'blocked'
-  | 'unknown'
-  | null
+type Readiness = string | null
+type Connectivity = 'online' | 'stale' | 'offline' | 'not_yet_connected'
 
 interface HealthResponse {
   service: string
@@ -56,6 +53,7 @@ interface Lab {
   lab_id: string
   name: string
   created_at_unix_seconds: number
+  archived_at_unix_seconds: number | null
 }
 
 interface Machine {
@@ -68,6 +66,7 @@ interface Machine {
   total_memory_bytes: number
   first_seen_unix_seconds: number
   last_seen_unix_seconds: number
+  decommissioned_at_unix_seconds: number | null
 }
 
 interface Profile {
@@ -75,6 +74,13 @@ interface Profile {
   version: number
   name: string
   created_at_unix_seconds: number
+}
+
+interface ProfileDefinition {
+  id: string
+  name: string
+  version: number
+  checks: Array<Record<string, unknown> & { id: string; name: string; required: boolean; type: string }>
 }
 
 interface MachineReadiness {
@@ -85,6 +91,12 @@ interface MachineReadiness {
   latest_run_id: string | null
   latest_profile_name: string | null
   latest_generated_at_unix_seconds: number | null
+  connectivity_status: Connectivity
+  last_agent_seen_unix_seconds: number | null
+  latest_received_at_unix_seconds: number | null
+  diagnostic_stale: boolean
+  agent_version: string | null
+  agent_capabilities: string[]
 }
 
 interface LabReadiness {
@@ -96,6 +108,10 @@ interface LabReadiness {
   blocked: number
   unknown: number
   not_yet_checked: number
+  stale: number
+  stale_diagnostics: number
+  offline: number
+  not_yet_connected: number
   machines: MachineReadiness[]
 }
 
@@ -105,6 +121,30 @@ interface MachineRow extends Machine {
   latest_run_id: string | null
   latest_profile_name: string | null
   latest_generated_at_unix_seconds: number | null
+  connectivity_status: Connectivity | null
+  last_agent_seen_unix_seconds: number | null
+  agent_version: string | null
+}
+
+interface PendingEnrollment {
+  pending_machine_id: string
+  hostname: string
+  operating_system: string
+  architecture: string
+  logical_cpu_count: number
+  total_memory_bytes: number
+  status: string
+  requested_at_unix_seconds: number
+  expires_at_unix_seconds: number
+  assigned_lab_id: string | null
+}
+
+interface EnrollmentCode {
+  code_id: string
+  created_at_unix_seconds: number
+  expires_at_unix_seconds: number
+  consumed_at_unix_seconds: number | null
+  revoked_at_unix_seconds: number | null
 }
 
 interface RunSummary {
@@ -116,6 +156,29 @@ interface RunSummary {
   readiness: string
   generated_at_unix_seconds: number
   received_at_unix_seconds: number
+}
+
+interface ScanJob {
+  job_id: string
+  machine_id: string | null
+  profile_id: string
+  profile_version: number
+  status: string
+  attempt_count: number
+  max_attempts: number
+  created_at_unix_seconds: number
+  lease_expires_at_unix_seconds: number | null
+  completed_at_unix_seconds: number | null
+  last_error: string | null
+}
+
+interface ReportTrendPoint {
+  utc_day: string
+  ready: number
+  needs_attention: number
+  blocked: number
+  unknown: number
+  total_reports: number
 }
 
 interface CheckResult {
@@ -176,6 +239,32 @@ async function api<T>(
     throw new Error(`HTTP ${response.status}: ${message}`)
   }
 
+  return payload as T
+}
+
+async function mutateApi<T>(
+  path: string,
+  method: 'POST' | 'PUT' | 'DELETE',
+  body?: unknown,
+): Promise<T> {
+  const response = await fetch(path, {
+    method,
+    headers: {
+      Accept: 'application/json',
+      'Content-Type': 'application/json',
+      'X-Benchcheck-Request': '1',
+    },
+    credentials: 'same-origin',
+    body: body === undefined ? undefined : JSON.stringify(body),
+  })
+  let payload: unknown = null
+  try { payload = await response.json() } catch { payload = null }
+  if (!response.ok) {
+    const message = payload && typeof payload === 'object' && 'error' in payload
+      ? String((payload as { error: unknown }).error)
+      : response.statusText || 'Request failed'
+    throw new Error(`HTTP ${response.status}: ${message}`)
+  }
   return payload as T
 }
 
@@ -260,6 +349,7 @@ function formatBytes(value: number): string {
 
 
 function machineStatus(machine: MachineRow): string {
+  if (machine.decommissioned_at_unix_seconds !== null) return 'decommissioned'
   if (machine.readiness) return machine.readiness
   return machine.lab_id ? 'not_checked' : 'unassigned'
 }
@@ -297,6 +387,16 @@ function StatusBadge({ status }: { status: string | null }) {
       className: 'bg-slate-100 text-slate-600 ring-slate-200',
       dot: 'bg-slate-400',
     },
+    online: { label: 'Online', className: 'bg-emerald-50 text-emerald-700 ring-emerald-200', dot: 'bg-emerald-500' },
+    stale: { label: 'Stale contact', className: 'bg-amber-50 text-amber-800 ring-amber-200', dot: 'bg-amber-500' },
+    offline: { label: 'Offline', className: 'bg-rose-50 text-rose-700 ring-rose-200', dot: 'bg-rose-500' },
+    not_yet_connected: { label: 'Never connected', className: 'bg-slate-100 text-slate-600 ring-slate-200', dot: 'bg-slate-400' },
+    decommissioned: { label: 'Decommissioned', className: 'bg-slate-200 text-slate-700 ring-slate-300', dot: 'bg-slate-500' },
+    queued: { label: 'Queued', className: 'bg-sky-50 text-sky-700 ring-sky-200', dot: 'bg-sky-500' },
+    leased: { label: 'Running', className: 'bg-indigo-50 text-indigo-700 ring-indigo-200', dot: 'bg-indigo-500' },
+    completed: { label: 'Completed', className: 'bg-emerald-50 text-emerald-700 ring-emerald-200', dot: 'bg-emerald-500' },
+    cancelled: { label: 'Cancelled', className: 'bg-slate-100 text-slate-600 ring-slate-200', dot: 'bg-slate-400' },
+    failed: { label: 'Failed', className: 'bg-rose-50 text-rose-700 ring-rose-200', dot: 'bg-rose-500' },
     unassigned: {
       label: 'Unassigned',
       className: 'bg-violet-50 text-violet-700 ring-violet-200',
@@ -416,14 +516,19 @@ function HealthIndicator({
 function MachineTable({
   machines,
   onSelect,
+  profiles = [],
+  onQueueScan,
   compact = false,
 }: {
   machines: MachineRow[]
   onSelect: (machineId: string) => void
+  profiles?: Profile[]
+  onQueueScan?: (machineId: string, profile: Profile) => Promise<void>
   compact?: boolean
 }) {
   const [query, setQuery] = useState('')
   const [statusFilter, setStatusFilter] = useState('all')
+  const [scanMessages, setScanMessages] = useState<Record<string, string>>({})
 
   const filtered = useMemo(() => {
     const search = query.trim().toLowerCase()
@@ -482,7 +587,9 @@ function MachineTable({
               <th className="px-4 py-3 font-semibold">Workstation</th>
               <th className="px-4 py-3 font-semibold">Laboratory</th>
               <th className="px-4 py-3 font-semibold">Operating system</th>
-              <th className="px-4 py-3 font-semibold">Latest readiness</th>
+              <th className="px-4 py-3 font-semibold">Agent</th>
+              <th className="px-4 py-3 font-semibold">Connectivity</th>
+              <th className="px-4 py-3 font-semibold">Diagnostic readiness</th>
               <th className="px-4 py-3 font-semibold">Last verified</th>
               <th className="px-4 py-3" />
             </tr>
@@ -517,6 +624,12 @@ function MachineTable({
                 <td className="px-4 py-3.5 text-sm capitalize text-slate-600">
                   {machine.operating_system}
                 </td>
+                <td className="px-4 py-3.5 text-xs text-slate-500">
+                  {machine.agent_version ?? 'Not reported'}
+                </td>
+                <td className="px-4 py-3.5">
+                  <StatusBadge status={machine.connectivity_status ?? 'not_yet_connected'} />
+                </td>
                 <td className="px-4 py-3.5">
                   <StatusBadge status={machineStatus(machine)} />
                 </td>
@@ -532,6 +645,13 @@ function MachineTable({
                     <ChevronRight size={17} />
                   </button>
                 </td>
+                {!compact && onQueueScan && <td className="px-4 py-3.5">
+                  <label className="sr-only" htmlFor={`scan-profile-${machine.machine_id}`}>Profile for {machine.hostname}</label>
+                  <select id={`scan-profile-${machine.machine_id}`} defaultValue="" disabled={machine.decommissioned_at_unix_seconds !== null} className="mb-1 h-8 max-w-36 rounded border border-slate-200 px-1 text-xs disabled:bg-slate-100 disabled:text-slate-400" onChange={(event) => { const selected = profiles.find((profile) => `${profile.profile_id}:${profile.version}` === event.target.value); if (selected) { setScanMessages((current) => ({ ...current, [machine.machine_id]: 'Queueing…' })); void onQueueScan(machine.machine_id, selected).then(() => setScanMessages((current) => ({ ...current, [machine.machine_id]: 'Scan queued' }))).catch((cause: unknown) => setScanMessages((current) => ({ ...current, [machine.machine_id]: cause instanceof Error ? cause.message : 'Queue failed' }))) } }}>
+                    <option value="">{machine.decommissioned_at_unix_seconds !== null ? 'Decommissioned' : 'Queue scan…'}</option>{profiles.map((profile) => <option key={`${profile.profile_id}:${profile.version}`} value={`${profile.profile_id}:${profile.version}`}>{profile.name} v{profile.version}</option>)}
+                  </select>
+                  {scanMessages[machine.machine_id] && <p role="status" className="max-w-36 text-[10px] text-slate-500">{scanMessages[machine.machine_id]}</p>}
+                </td>}
               </tr>
             ))}
           </tbody>
@@ -574,6 +694,8 @@ function OverviewPage({
   referenceNow: number | null
   onSelectMachine: (id: string) => void
 }) {
+  const [exportError, setExportError] = useState<string | null>(null)
+  const [exporting, setExporting] = useState(false)
   const counts = useMemo(() => ({
     ready: machines.filter((machine) => machine.readiness === 'ready').length,
     attention: machines.filter((machine) => machine.readiness === 'needs_attention').length,
@@ -672,6 +794,29 @@ function OverviewPage({
     },
   ]
 
+  async function exportReports() {
+    setExporting(true)
+    setExportError(null)
+    try {
+      const response = await fetch('/api/v1/reports/export.csv', {
+        headers: { 'X-Benchcheck-Request': '1' },
+        credentials: 'same-origin',
+      })
+      if (!response.ok) throw new Error(`Export failed (HTTP ${response.status}).`)
+      const blob = await response.blob()
+      const url = URL.createObjectURL(blob)
+      const link = document.createElement('a')
+      link.href = url
+      link.download = 'benchcheck-reports.csv'
+      link.click()
+      URL.revokeObjectURL(url)
+    } catch (cause) {
+      setExportError(cause instanceof Error ? cause.message : 'Could not export reports.')
+    } finally {
+      setExporting(false)
+    }
+  }
+
   return (
     <div className="space-y-8">
       <section className="flex flex-col justify-between gap-5 border-b border-[#d7d9d0] pb-6 sm:flex-row sm:items-end">
@@ -687,6 +832,13 @@ function OverviewPage({
           </p>
         </div>
 
+        <div className="flex flex-wrap items-center gap-4">
+          <div>
+            <button type="button" disabled={exporting} onClick={() => void exportReports()} className="rounded-md border border-[#c7cdc2] bg-white px-3 py-2 text-xs font-semibold text-[#34453a] hover:bg-[#f4f5f0] disabled:opacity-50">
+              {exporting ? 'Preparing CSV…' : 'Export report history'}
+            </button>
+            {exportError && <p role="alert" className="mt-1 max-w-48 text-xs text-rose-700">{exportError}</p>}
+          </div>
         <div className="min-w-[180px] border-l-2 border-[#9eb36c] pl-4">
           <p className="text-[9px] font-bold uppercase tracking-[0.16em] text-[#899087]">
             Data snapshot
@@ -698,7 +850,10 @@ function OverviewPage({
             Latest check: {latestVerified}
           </p>
         </div>
+        </div>
       </section>
+
+      <ReportTrendPanel />
 
       <section aria-label="Readiness summary">
         <div className="mb-3 flex flex-wrap items-end justify-between gap-2">
@@ -943,16 +1098,102 @@ function OverviewPage({
   )
 }
 
+function ReportTrendPanel() {
+  const [points, setPoints] = useState<ReportTrendPoint[] | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  useEffect(() => {
+    const controller = new AbortController()
+    const timer = window.setTimeout(() => {
+      const to = Math.floor(Date.now() / 1000)
+      void api<ReportTrendPoint[]>(`/api/v1/reports/trends?from_unix_seconds=${to - 29 * 86400}&to_unix_seconds=${to}`, controller.signal)
+        .then(setPoints)
+        .catch((cause: unknown) => {
+          if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : 'Could not load report trends.')
+        })
+    }, 0)
+    return () => {
+      window.clearTimeout(timer)
+      controller.abort()
+    }
+  }, [])
+
+  return (
+    <section className="rounded-xl border border-[#d7d9d0] bg-[#faf9f5] p-4 sm:p-5" aria-labelledby="report-trend-title">
+      <div className="flex flex-wrap items-end justify-between gap-2">
+        <div>
+          <h2 id="report-trend-title" className="text-sm font-semibold text-[#202923]">Diagnostic outcomes over 30 days</h2>
+          <p className="mt-1 text-xs text-[#68716a]">Daily report counts by recorded readiness. Counts are reports, not unique machines.</p>
+        </div>
+        {points && <p className="text-xs text-slate-500">{points.reduce((sum, point) => sum + point.total_reports, 0)} reports</p>}
+      </div>
+      {error && <p role="alert" className="mt-3 rounded-lg bg-rose-50 p-3 text-xs text-rose-700">{error}</p>}
+      {points === null && !error && <p className="mt-4 text-sm text-slate-500">Loading report history…</p>}
+      {points?.length === 0 && <p className="mt-4 text-sm text-slate-500">No reports were recorded in this period.</p>}
+      {points && points.length > 0 && <div className="mt-4 space-y-2">
+        {points.map((point) => <div key={point.utc_day} className="grid grid-cols-[6.5rem_1fr_5rem] items-center gap-3 text-xs">
+          <span className="text-slate-600">{point.utc_day}</span>
+          <div className="flex h-3 overflow-hidden rounded bg-slate-200" role="img" aria-label={`${point.utc_day}: ${point.ready} ready, ${point.needs_attention} needs attention, ${point.blocked} blocked, ${point.unknown} unknown reports`}>
+            {point.ready > 0 && <span className="bg-emerald-500" style={{ width: `${(point.ready / point.total_reports) * 100}%` }} />}
+            {point.needs_attention > 0 && <span className="bg-amber-500" style={{ width: `${(point.needs_attention / point.total_reports) * 100}%` }} />}
+            {point.blocked > 0 && <span className="bg-rose-500" style={{ width: `${(point.blocked / point.total_reports) * 100}%` }} />}
+            {point.unknown > 0 && <span className="bg-slate-500" style={{ width: `${(point.unknown / point.total_reports) * 100}%` }} />}
+          </div>
+          <span className="text-right tabular-nums text-slate-500">{point.total_reports} reports</span>
+        </div>)}
+        <div className="flex flex-wrap gap-x-4 gap-y-1 border-t border-slate-200 pt-3 text-[11px] text-slate-600">
+          <span><span className="text-emerald-600">●</span> Ready</span><span><span className="text-amber-600">●</span> Needs attention</span><span><span className="text-rose-600">●</span> Blocked</span><span><span className="text-slate-600">●</span> Unknown</span>
+        </div>
+      </div>}
+    </section>
+  )
+}
+
 
 // ==================================================
 
 function LaboratoriesPage({
   labs,
   summaries,
+  profiles,
+  onAssignProfile,
+  onQueueLabScan,
+  onCreated,
+  onRename,
+  onArchive,
 }: {
   labs: Lab[]
   summaries: LabReadiness[]
+  profiles: Profile[]
+  onAssignProfile: (labId: string, profile: Profile) => Promise<void>
+  onQueueLabScan: (labId: string, profile: Profile) => Promise<void>
+  onCreated: () => void
+  onRename: (labId: string, name: string) => Promise<void>
+  onArchive: (labId: string) => Promise<void>
 }) {
+  const [name, setName] = useState('')
+  const [formError, setFormError] = useState<string | null>(null)
+  const [saving, setSaving] = useState(false)
+  const [selectedScanProfiles, setSelectedScanProfiles] = useState<Record<string, string>>({})
+  const [scanNotices, setScanNotices] = useState<Record<string, string>>({})
+  const [editingLabId, setEditingLabId] = useState<string | null>(null)
+  const [editingName, setEditingName] = useState('')
+  const [lifecycleBusy, setLifecycleBusy] = useState(false)
+
+  async function createLab(event: React.FormEvent) {
+    event.preventDefault()
+    setSaving(true)
+    setFormError(null)
+    try {
+      await mutateApi('/api/v1/labs', 'POST', { name })
+      setName('')
+      onCreated()
+    } catch (cause) {
+      setFormError(cause instanceof Error ? cause.message : 'Could not create laboratory.')
+    } finally {
+      setSaving(false)
+    }
+  }
+
   return (
     <div>
       <SectionHeading
@@ -960,6 +1201,13 @@ function LaboratoriesPage({
         title="Laboratories"
         description="Readiness summaries for registered computer laboratories."
       />
+
+      <form onSubmit={createLab} className="mb-5 flex flex-col gap-2 rounded-xl border border-slate-200 bg-white p-4 sm:flex-row">
+        <label className="sr-only" htmlFor="new-lab-name">Laboratory name</label>
+        <input id="new-lab-name" required maxLength={100} value={name} onChange={(event) => setName(event.target.value)} placeholder="New laboratory name" className="h-10 flex-1 rounded-lg border border-slate-200 px-3 text-sm" />
+        <button disabled={saving} className="rounded-lg bg-[#243b31] px-4 py-2 text-sm font-semibold text-white disabled:opacity-50">{saving ? 'Creating…' : 'Create laboratory'}</button>
+        {formError && <p role="alert" className="w-full text-sm text-rose-700">{formError}</p>}
+      </form>
 
       {labs.length === 0 ? (
         <div className="rounded-xl border border-slate-200 bg-white">
@@ -983,7 +1231,16 @@ function LaboratoriesPage({
                       <Building2 size={21} />
                     </div>
                     <div>
-                      <h2 className="font-semibold text-slate-900">{lab.name}</h2>
+                      {editingLabId === lab.lab_id ? <form className="flex gap-2" onSubmit={(event) => {
+                        event.preventDefault()
+                        setLifecycleBusy(true)
+                        void onRename(lab.lab_id, editingName).then(() => setEditingLabId(null)).catch((cause: unknown) => setFormError(cause instanceof Error ? cause.message : 'Could not rename laboratory.')).finally(() => setLifecycleBusy(false))
+                      }}>
+                        <label className="sr-only" htmlFor={`rename-lab-${lab.lab_id}`}>Laboratory name</label>
+                        <input id={`rename-lab-${lab.lab_id}`} required maxLength={100} value={editingName} onChange={(event) => setEditingName(event.target.value)} className="h-8 rounded border border-slate-300 px-2 text-sm" />
+                        <button disabled={lifecycleBusy} className="text-xs font-semibold text-emerald-700">Save</button>
+                        <button type="button" onClick={() => setEditingLabId(null)} className="text-xs text-slate-500">Cancel</button>
+                      </form> : <h2 className="font-semibold text-slate-900">{lab.name}</h2>}
                       <p className="mt-0.5 text-xs text-slate-500">
                         Registered {formatDate(lab.created_at_unix_seconds)}
                       </p>
@@ -1012,16 +1269,159 @@ function LaboratoriesPage({
                 <div className="mt-4 flex flex-wrap gap-x-4 gap-y-2 border-t border-slate-100 pt-3 text-xs text-slate-500">
                   <span>{summary?.unknown ?? 0} unknown</span>
                   <span>{summary?.not_yet_checked ?? 0} not checked</span>
+                  <span>{summary?.offline ?? 0} offline</span>
+                  <span>{summary?.stale ?? 0} stale contact</span>
+                  <span>{summary?.stale_diagnostics ?? 0} stale diagnostics</span>
                 </div>
+
+                {profiles.length > 0 && <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-slate-100 pt-3">
+                  <label htmlFor={`assign-${lab.lab_id}`} className="text-xs font-medium text-slate-600">Assign diagnostic profile</label>
+                  <select id={`assign-${lab.lab_id}`} disabled={lab.archived_at_unix_seconds !== null} defaultValue="" className="h-9 rounded-md border border-slate-200 px-2 text-xs disabled:bg-slate-100" onChange={(event) => { const profile = profiles.find((candidate) => `${candidate.profile_id}:${candidate.version}` === event.target.value); if (profile) void onAssignProfile(lab.lab_id, profile) }}>
+                    <option value="">Select profile…</option>{profiles.map((profile) => <option key={`${profile.profile_id}:${profile.version}`} value={`${profile.profile_id}:${profile.version}`}>{profile.name} v{profile.version}</option>)}
+                  </select>
+                  <label htmlFor={`scan-lab-${lab.lab_id}`} className="ml-3 text-xs font-medium text-slate-600">Queue lab scan</label>
+                  <select id={`scan-lab-${lab.lab_id}`} disabled={lab.archived_at_unix_seconds !== null} value={selectedScanProfiles[lab.lab_id] ?? ''} className="h-9 rounded-md border border-slate-200 px-2 text-xs disabled:bg-slate-100" onChange={(event) => setSelectedScanProfiles((current) => ({ ...current, [lab.lab_id]: event.target.value }))}>
+                    <option value="">Select profile…</option>{profiles.map((profile) => <option key={`${profile.profile_id}:${profile.version}`} value={`${profile.profile_id}:${profile.version}`}>{profile.name} v{profile.version}</option>)}
+                  </select>
+                  <button disabled={lab.archived_at_unix_seconds !== null || !selectedScanProfiles[lab.lab_id]} className="rounded-md border border-slate-300 px-3 py-2 text-xs font-semibold text-slate-700 disabled:opacity-40" onClick={() => {
+                    const selected = profiles.find((profile) => `${profile.profile_id}:${profile.version}` === selectedScanProfiles[lab.lab_id])
+                    if (selected) void onQueueLabScan(lab.lab_id, selected).then(() => setScanNotices((current) => ({ ...current, [lab.lab_id]: 'Scan jobs queued for this laboratory.' }))).catch((cause: unknown) => setScanNotices((current) => ({ ...current, [lab.lab_id]: cause instanceof Error ? cause.message : 'Could not queue laboratory scans.' })))
+                  }}>Queue scans</button>
+                  {scanNotices[lab.lab_id] && <span role="status" className="text-xs text-slate-500">{scanNotices[lab.lab_id]}</span>}
+                </div>}
 
                 <p className="mt-3 break-all text-[10px] text-slate-400">
                   ID: {lab.lab_id}
                 </p>
+                <div className="mt-3 flex gap-3 border-t border-slate-100 pt-3">
+                  {lab.archived_at_unix_seconds === null ? <>
+                    <button type="button" onClick={() => { setEditingLabId(lab.lab_id); setEditingName(lab.name); setFormError(null) }} className="text-xs font-semibold text-slate-600 hover:text-slate-900">Rename</button>
+                    <button type="button" disabled={lifecycleBusy} onClick={() => {
+                      if (!window.confirm(`Archive ${lab.name}? New enrollments and scans will stop; existing machines and reports remain.`)) return
+                      setLifecycleBusy(true)
+                      void onArchive(lab.lab_id).catch((cause: unknown) => setFormError(cause instanceof Error ? cause.message : 'Could not archive laboratory.')).finally(() => setLifecycleBusy(false))
+                    }} className="text-xs font-semibold text-rose-700 disabled:opacity-50">Archive laboratory</button>
+                  </> : <span className="text-xs font-semibold text-slate-600">Archived</span>}
+                </div>
               </section>
             )
           })}
         </div>
       )}
+    </div>
+  )
+}
+
+function EnrollmentPage({ labs, onChanged }: { labs: Lab[]; onChanged: () => void }) {
+  const [codes, setCodes] = useState<EnrollmentCode[]>([])
+  const [pending, setPending] = useState<PendingEnrollment[]>([])
+  const [expires, setExpires] = useState(1800)
+  const [oneTimeCode, setOneTimeCode] = useState<string | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [busyId, setBusyId] = useState<string | null>(null)
+  const [selectedLabs, setSelectedLabs] = useState<Record<string, string>>({})
+
+  const refresh = useCallback(async () => {
+    try {
+      const [nextCodes, nextPending] = await Promise.all([
+        api<EnrollmentCode[]>('/api/v1/enrollment-codes'),
+        api<PendingEnrollment[]>('/api/v1/enrollments/pending'),
+      ])
+      setCodes(nextCodes)
+      setPending(nextPending)
+      setError(null)
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Unable to load enrollment requests.')
+    }
+  }, [])
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => { void refresh() }, 0)
+    return () => window.clearTimeout(timer)
+  }, [refresh])
+
+  async function createCode(event: React.FormEvent) {
+    event.preventDefault()
+    setError(null)
+    try {
+      const created = await mutateApi<{ code: string }>('/api/v1/enrollment-codes', 'POST', { expires_in_seconds: expires })
+      setOneTimeCode(created.code)
+      await refresh()
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Could not create enrollment code.')
+    }
+  }
+
+  async function decide(item: PendingEnrollment, decision: 'approve' | 'reject', labId?: string) {
+    if (decision === 'reject' && !window.confirm(`Reject enrollment for ${item.hostname}?`)) return
+    if (decision === 'approve' && !labId) {
+      setError('Choose a laboratory before approving this workstation.')
+      return
+    }
+    setBusyId(item.pending_machine_id)
+    setError(null)
+    try {
+      await mutateApi(`/api/v1/enrollments/pending/${encodeURIComponent(item.pending_machine_id)}/${decision}`, 'POST', decision === 'approve' ? { assigned_lab_id: labId } : undefined)
+      await refresh()
+      onChanged()
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : `Could not ${decision} enrollment.`)
+    } finally {
+      setBusyId(null)
+    }
+  }
+
+  async function revoke(codeId: string) {
+    if (!window.confirm('Revoke this unused enrollment code?')) return
+    try {
+      await mutateApi(`/api/v1/enrollment-codes/${encodeURIComponent(codeId)}`, 'DELETE')
+      await refresh()
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Could not revoke enrollment code.')
+    }
+  }
+
+  return (
+    <div className="space-y-7">
+      <SectionHeading eyebrow="Secure onboarding" title="Agent enrollment" description="Pairing codes are shown once. Workstations remain pending until an administrator assigns a lab and approves them." />
+      {error && <p role="alert" className="rounded-lg border border-rose-200 bg-rose-50 p-3 text-sm text-rose-800">{error}</p>}
+      <section className="rounded-xl border border-slate-200 bg-white p-5">
+        <h2 className="font-semibold text-slate-900">Create one-time pairing code</h2>
+        <form onSubmit={createCode} className="mt-3 flex flex-col gap-3 sm:flex-row sm:items-end">
+          <label className="text-xs font-medium text-slate-600">Expires in
+            <select value={expires} onChange={(event) => setExpires(Number(event.target.value))} className="mt-1 block h-10 rounded-lg border border-slate-200 px-3 text-sm">
+              <option value={900}>15 minutes</option><option value={1800}>30 minutes</option><option value={3600}>1 hour</option><option value={86400}>24 hours</option>
+            </select>
+          </label>
+          <button className="h-10 rounded-lg bg-[#243b31] px-4 text-sm font-semibold text-white">Generate pairing code</button>
+        </form>
+        {oneTimeCode && <div className="mt-4 rounded-lg border border-amber-300 bg-amber-50 p-4" role="status">
+          <p className="text-sm font-semibold text-amber-950">Copy this code now. It will not be shown again.</p>
+          <code className="mt-2 block break-all text-lg tracking-wider text-amber-950">{oneTimeCode}</code>
+          <button onClick={() => void navigator.clipboard?.writeText(oneTimeCode)} className="mt-3 rounded-md border border-amber-500 px-3 py-1.5 text-xs font-semibold text-amber-900">Copy code</button>
+          <button onClick={() => setOneTimeCode(null)} className="ml-2 rounded-md border border-slate-300 px-3 py-1.5 text-xs font-semibold text-slate-700">Dismiss</button>
+        </div>}
+      </section>
+
+      <section className="rounded-xl border border-slate-200 bg-white p-5">
+        <h2 className="font-semibold text-slate-900">Pending workstation requests</h2>
+        {pending.length === 0 ? <p className="py-8 text-center text-sm text-slate-500">No workstations are waiting for approval.</p> : <div className="mt-4 divide-y divide-slate-100">
+          {pending.map((item) => <div key={item.pending_machine_id} className="flex flex-col gap-3 py-4 lg:flex-row lg:items-center lg:justify-between">
+            <div><p className="font-semibold text-slate-900">{item.hostname}</p><p className="mt-1 text-xs text-slate-500">{item.operating_system} · {item.architecture} · {item.logical_cpu_count} CPUs · {formatBytes(item.total_memory_bytes)}</p><p className="mt-1 text-xs text-slate-500">Requested {formatDate(item.requested_at_unix_seconds)} · {item.status}</p></div>
+            {item.status === 'pending' && <div className="flex flex-wrap items-center gap-2">
+              <label className="sr-only" htmlFor={`lab-${item.pending_machine_id}`}>Assign laboratory</label>
+              <select id={`lab-${item.pending_machine_id}`} value={selectedLabs[item.pending_machine_id] ?? ''} className="h-9 rounded-md border border-slate-200 px-2 text-sm" onChange={(event) => setSelectedLabs((current) => ({ ...current, [item.pending_machine_id]: event.target.value }))}><option value="">Choose laboratory</option>{labs.map((lab) => <option key={lab.lab_id} value={lab.lab_id}>{lab.name}</option>)}</select>
+              <button disabled={busyId === item.pending_machine_id} onClick={() => void decide(item, 'approve', selectedLabs[item.pending_machine_id])} className="rounded-md bg-emerald-700 px-3 py-2 text-xs font-semibold text-white disabled:opacity-50">Approve</button>
+              <button disabled={busyId === item.pending_machine_id} onClick={() => void decide(item, 'reject')} className="rounded-md border border-rose-300 px-3 py-2 text-xs font-semibold text-rose-700 disabled:opacity-50">Reject</button>
+            </div>}
+          </div>)}
+        </div>}
+      </section>
+
+      <section className="rounded-xl border border-slate-200 bg-white p-5">
+        <h2 className="font-semibold text-slate-900">Pairing code history</h2>
+        {codes.length === 0 ? <p className="py-6 text-sm text-slate-500">No pairing codes have been created.</p> : <div className="mt-3 divide-y divide-slate-100">{codes.map((code) => <div key={code.code_id} className="flex items-center justify-between gap-3 py-3 text-xs"><span><span className="font-mono text-slate-600">{code.code_id}</span><span className="ml-3 text-slate-500">Expires {formatDate(code.expires_at_unix_seconds)}</span><span className="ml-2 text-slate-500">{code.consumed_at_unix_seconds ? 'Consumed' : code.revoked_at_unix_seconds ? 'Revoked' : 'Unused'}</span></span>{!code.consumed_at_unix_seconds && !code.revoked_at_unix_seconds && <button onClick={() => void revoke(code.code_id)} className="font-semibold text-rose-700">Revoke</button>}</div>)}</div>}
+      </section>
     </div>
   )
 }
@@ -1032,10 +1432,14 @@ function LaboratoriesPage({
 
 function MachinesPage({
   machines,
+  profiles,
   onSelectMachine,
+  onQueueScan,
 }: {
   machines: MachineRow[]
+  profiles: Profile[]
   onSelectMachine: (id: string) => void
+  onQueueScan: (machineId: string, profile: Profile) => Promise<void>
 }) {
   return (
     <div>
@@ -1057,6 +1461,8 @@ function MachinesPage({
         <MachineTable
           machines={machines}
           onSelect={onSelectMachine}
+          profiles={profiles}
+          onQueueScan={onQueueScan}
         />
       </section>
     </div>
@@ -1067,7 +1473,70 @@ function MachinesPage({
 // PROFILES PAGE
 // ==================================================
 
-function ProfilesPage({ profiles }: { profiles: Profile[] }) {
+function ProfilesPage({ profiles, onCreated }: { profiles: Profile[]; onCreated: () => void }) {
+  const [id, setId] = useState('')
+  const [name, setName] = useState('')
+  const [error, setError] = useState<string | null>(null)
+  const [saving, setSaving] = useState(false)
+  const [versionDraft, setVersionDraft] = useState<ProfileDefinition | null>(null)
+  const [versionText, setVersionText] = useState('')
+  const [versionError, setVersionError] = useState<string | null>(null)
+  const [versionSaving, setVersionSaving] = useState(false)
+
+  async function createProfile(event: React.FormEvent) {
+    event.preventDefault()
+    setSaving(true)
+    setError(null)
+    try {
+      await mutateApi('/api/v1/profiles', 'POST', {
+        id,
+        name,
+        version: 1,
+        checks: [{ id: 'python_available', name: 'Python available', required: true, type: 'python_available' }],
+      })
+      setId('')
+      setName('')
+      onCreated()
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Could not create profile.')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  async function startVersion(profile: Profile) {
+    setVersionError(null)
+    try {
+      const definition = await api<ProfileDefinition>(`/api/v1/profiles/${encodeURIComponent(profile.profile_id)}/${profile.version}`)
+      const next = { ...definition, version: profile.version + 1 }
+      setVersionDraft(next)
+      setVersionText(JSON.stringify(next, null, 2))
+    } catch (cause) {
+      setVersionError(cause instanceof Error ? cause.message : 'Could not load the profile definition.')
+    }
+  }
+
+  async function saveVersion(event: React.FormEvent) {
+    event.preventDefault()
+    if (!versionDraft) return
+    setVersionSaving(true)
+    setVersionError(null)
+    try {
+      const parsed: unknown = JSON.parse(versionText)
+      if (!parsed || typeof parsed !== 'object' || !('id' in parsed) || !('version' in parsed) || !('checks' in parsed)) {
+        throw new Error('Profile JSON must include id, version, name, and checks.')
+      }
+      await mutateApi(`/api/v1/profiles/${encodeURIComponent(versionDraft.id)}/versions`, 'POST', parsed)
+      setVersionDraft(null)
+      setVersionText('')
+      onCreated()
+    } catch (cause) {
+      setVersionError(cause instanceof Error ? cause.message : 'Could not save the profile version.')
+    } finally {
+      setVersionSaving(false)
+    }
+  }
+
   return (
     <div>
       <SectionHeading
@@ -1075,6 +1544,30 @@ function ProfilesPage({ profiles }: { profiles: Profile[] }) {
         title="Readiness profiles"
         description="Registered definitions used to evaluate workstation requirements."
       />
+
+      <form onSubmit={createProfile} className="mb-5 grid gap-2 rounded-xl border border-slate-200 bg-white p-4 sm:grid-cols-[1fr_1fr_auto]">
+        <label className="sr-only" htmlFor="profile-id">Profile ID</label>
+        <input id="profile-id" required maxLength={64} value={id} onChange={(event) => setId(event.target.value)} placeholder="Profile ID" className="h-10 rounded-lg border border-slate-200 px-3 text-sm" />
+        <label className="sr-only" htmlFor="profile-name">Profile name</label>
+        <input id="profile-name" required maxLength={120} value={name} onChange={(event) => setName(event.target.value)} placeholder="Profile name" className="h-10 rounded-lg border border-slate-200 px-3 text-sm" />
+        <button disabled={saving} className="rounded-lg bg-[#243b31] px-4 py-2 text-sm font-semibold text-white disabled:opacity-50">{saving ? 'Creating…' : 'Create Python profile'}</button>
+        {error && <p role="alert" className="text-sm text-rose-700 sm:col-span-3">{error}</p>}
+        <p className="text-xs text-slate-500 sm:col-span-3">Creates an immutable version 1 profile with one supported typed Python availability check.</p>
+      </form>
+
+      {versionDraft && <form onSubmit={saveVersion} className="mb-5 rounded-xl border border-indigo-200 bg-indigo-50/50 p-4">
+        <div className="flex items-start justify-between gap-3">
+          <div>
+            <h2 className="text-sm font-semibold text-slate-900">Edit {versionDraft.name} as version {versionDraft.version}</h2>
+            <p className="mt-1 text-xs text-slate-600">Versions are immutable. Edit the typed JSON definition; Central validates check IDs, thresholds, and supported parameters before saving.</p>
+          </div>
+          <button type="button" onClick={() => setVersionDraft(null)} className="text-xs font-semibold text-slate-600">Close</button>
+        </div>
+        <label className="sr-only" htmlFor="profile-version-json">Profile JSON definition</label>
+        <textarea id="profile-version-json" required rows={15} spellCheck={false} value={versionText} onChange={(event) => setVersionText(event.target.value)} className="mt-3 w-full rounded-lg border border-slate-300 bg-white p-3 font-mono text-xs leading-5" />
+        {versionError && <p role="alert" className="mt-2 text-sm text-rose-700">{versionError}</p>}
+        <button disabled={versionSaving} className="mt-3 rounded-lg bg-[#243b31] px-4 py-2 text-sm font-semibold text-white disabled:opacity-50">{versionSaving ? 'Saving…' : `Publish version ${versionDraft.version}`}</button>
+      </form>}
 
       <section className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm shadow-slate-200/40">
         {profiles.length === 0 ? (
@@ -1092,6 +1585,7 @@ function ProfilesPage({ profiles }: { profiles: Profile[] }) {
                   <th className="px-5 py-3 font-semibold">Profile ID</th>
                   <th className="px-5 py-3 font-semibold">Version</th>
                   <th className="px-5 py-3 font-semibold">Registered</th>
+                  <th className="px-5 py-3 font-semibold">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
@@ -1113,6 +1607,9 @@ function ProfilesPage({ profiles }: { profiles: Profile[] }) {
                     </td>
                     <td className="px-5 py-4 text-xs text-slate-500">
                       {formatDate(profile.created_at_unix_seconds)}
+                    </td>
+                    <td className="px-5 py-4">
+                      {!profiles.some((candidate) => candidate.profile_id === profile.profile_id && candidate.version > profile.version) && <button type="button" onClick={() => void startVersion(profile)} className="text-xs font-semibold text-indigo-700 hover:text-indigo-900">Edit as new version</button>}
                     </td>
                   </tr>
                 ))}
@@ -1492,6 +1989,9 @@ function MachineDrawer({
   onClose,
   onSelectRun,
   onBackToRuns,
+  onRevokeCredentials,
+  onDecommission,
+  onCancelScanJob,
 }: {
   machine: MachineRow | undefined
   latest: MachineReadiness | null
@@ -1505,7 +2005,37 @@ function MachineDrawer({
   onClose: () => void
   onSelectRun: (id: string) => void
   onBackToRuns: () => void
+  onRevokeCredentials: (machineId: string) => Promise<void>
+  onDecommission: (machineId: string) => Promise<void>
+  onCancelScanJob: (jobId: string) => Promise<void>
 }) {
+  const [revokingCredentials, setRevokingCredentials] = useState(false)
+  const [decommissioning, setDecommissioning] = useState(false)
+  const [credentialNotice, setCredentialNotice] = useState<string | null>(null)
+  const [jobs, setJobs] = useState<ScanJob[] | null>(null)
+  const jobsLoading = jobs === null
+  const [jobsError, setJobsError] = useState<string | null>(null)
+  const [cancellingJobId, setCancellingJobId] = useState<string | null>(null)
+  const machineId = machine?.machine_id
+  const refreshJobs = useCallback(async (signal?: AbortSignal) => {
+    if (!machineId) return
+    try {
+      const result = await api<ScanJob[]>(`/api/v1/machines/${encodeURIComponent(machineId)}/scan-jobs`, signal)
+      setJobs(result)
+      setJobsError(null)
+    } catch (cause) {
+      if (!signal?.aborted) setJobsError(cause instanceof Error ? cause.message : 'Could not load scan jobs.')
+    }
+  }, [machineId])
+  useEffect(() => {
+    if (!machineId) return
+    const controller = new AbortController()
+    const timer = window.setTimeout(() => { void refreshJobs(controller.signal) }, 0)
+    return () => {
+      window.clearTimeout(timer)
+      controller.abort()
+    }
+  }, [machineId, refreshJobs])
   if (!machine) return null
 
   return (
@@ -1681,6 +2211,69 @@ function MachineDrawer({
                         {machine.lab_name ?? 'Not assigned'}
                       </p>
                     </div>
+                    <div className="mt-3 border-t border-slate-100 pt-3">
+                      <button
+                        type="button"
+                        disabled={revokingCredentials}
+                        onClick={() => {
+                          if (!window.confirm(`Revoke all active Agent credentials for ${machine.hostname}? The Agent will stop authenticating until it is re-enrolled or reissued a credential.`)) return
+                          setRevokingCredentials(true)
+                          setCredentialNotice(null)
+                          void onRevokeCredentials(machine.machine_id)
+                            .then(() => setCredentialNotice('Active Agent credentials revoked.'))
+                            .catch((cause: unknown) => setCredentialNotice(cause instanceof Error ? cause.message : 'Credential revocation failed.'))
+                            .finally(() => setRevokingCredentials(false))
+                        }}
+                        className="rounded-md border border-rose-200 px-3 py-2 text-xs font-semibold text-rose-700 hover:bg-rose-50 disabled:opacity-50"
+                      >
+                        {revokingCredentials ? 'Revoking…' : 'Revoke Agent credentials'}
+                      </button>
+                      {credentialNotice && <p role="status" className="mt-2 text-xs text-slate-600">{credentialNotice}</p>}
+                      <button
+                        type="button"
+                        disabled={decommissioning || machine.decommissioned_at_unix_seconds !== null}
+                        onClick={() => {
+                          if (!window.confirm(`Decommission ${machine.hostname}? Agent credentials will be revoked, queued scans cancelled, and historical reports retained.`)) return
+                          setDecommissioning(true)
+                          setCredentialNotice(null)
+                          void onDecommission(machine.machine_id)
+                            .then(() => setCredentialNotice('Workstation decommissioned; history retained.'))
+                            .catch((cause: unknown) => setCredentialNotice(cause instanceof Error ? cause.message : 'Decommission failed.'))
+                            .finally(() => setDecommissioning(false))
+                        }}
+                        className="mt-2 rounded-md border border-rose-200 px-3 py-2 text-xs font-semibold text-rose-700 hover:bg-rose-50 disabled:opacity-50"
+                      >
+                        {decommissioning ? 'Decommissioning…' : machine.decommissioned_at_unix_seconds === null ? 'Decommission workstation' : 'Decommissioned'}
+                      </button>
+                    </div>
+                  </section>
+
+                  <section>
+                    <div className="mb-3 flex items-center justify-between">
+                      <h3 className="font-semibold text-slate-900">Scan jobs</h3>
+                      <button type="button" onClick={() => void refreshJobs()} className="text-xs font-semibold text-indigo-700">Refresh</button>
+                    </div>
+                    {jobsLoading && <p className="py-3 text-sm text-slate-500">Loading scan jobs…</p>}
+                    {jobsError && <p role="alert" className="rounded-lg bg-rose-50 p-3 text-xs text-rose-700">{jobsError}</p>}
+                    {!jobsLoading && !jobsError && jobs?.length === 0 && <p className="rounded-lg bg-slate-50 p-3 text-xs text-slate-500">No scan jobs have been queued.</p>}
+                    <div className="space-y-2">
+                      {jobs?.slice(0, 20).map((job) => <div key={job.job_id} className="rounded-lg border border-slate-200 p-3">
+                        <div className="flex items-start justify-between gap-3">
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-2"><StatusBadge status={job.status} /><span className="text-xs font-medium text-slate-700">{job.profile_id} v{job.profile_version}</span></div>
+                            <p className="mt-1 text-[11px] text-slate-500">Attempt {job.attempt_count}/{job.max_attempts} · queued {formatDate(job.created_at_unix_seconds)}</p>
+                            {job.lease_expires_at_unix_seconds !== null && <p className="mt-1 text-[11px] text-slate-500">Lease expires {formatDate(job.lease_expires_at_unix_seconds)}</p>}
+                            {job.last_error && <p className="mt-1 text-[11px] text-rose-700">{job.last_error}</p>}
+                          </div>
+                          {['queued', 'leased'].includes(job.status) && <button type="button" disabled={cancellingJobId === job.job_id} onClick={() => {
+                            if (!window.confirm(`Cancel this ${job.status} scan job?`)) return
+                            setCancellingJobId(job.job_id)
+                            void onCancelScanJob(job.job_id).then(() => refreshJobs()).catch((cause: unknown) => setJobsError(cause instanceof Error ? cause.message : 'Could not cancel the scan job.')).finally(() => setCancellingJobId(null))
+                          }} className="shrink-0 text-xs font-semibold text-rose-700 disabled:opacity-50">{cancellingJobId === job.job_id ? 'Cancelling…' : 'Cancel'}</button>}
+                        </div>
+                      </div>)}
+                    </div>
+                    {jobs && jobs.length > 20 && <p className="mt-2 text-xs text-slate-500">Showing the 20 most recent of {jobs.length} jobs.</p>}
                   </section>
 
                   <section>
@@ -1748,6 +2341,7 @@ const navigation: {
   { id: 'machines', label: 'Workstations', icon: Monitor, group: 'OPERATIONS' },
   { id: 'laboratories', label: 'Laboratories', icon: Building2, group: 'OPERATIONS' },
   { id: 'profiles', label: 'Diagnostic profiles', icon: Layers3, group: 'CONFIGURATION' },
+  { id: 'enrollment', label: 'Agent enrollment', icon: KeyRound, group: 'CONFIGURATION' },
 ]
 
 const viewTitles: Record<View, { title: string; subtitle: string }> = {
@@ -1766,6 +2360,10 @@ const viewTitles: Record<View, { title: string; subtitle: string }> = {
   profiles: {
     title: 'Diagnostic profiles',
     subtitle: 'Approved sets of checks used to verify practical readiness.',
+  },
+  enrollment: {
+    title: 'Agent enrollment',
+    subtitle: 'Pair workstations and review enrollment requests.',
   },
 }
 function App() {
@@ -1869,6 +2467,9 @@ function App() {
         latest_profile_name: readiness?.latest_profile_name ?? null,
         latest_generated_at_unix_seconds:
           readiness?.latest_generated_at_unix_seconds ?? null,
+        connectivity_status: readiness?.connectivity_status ?? null,
+        last_agent_seen_unix_seconds: readiness?.last_agent_seen_unix_seconds ?? null,
+        agent_version: readiness?.agent_version ?? null,
       }
     })
   }, [machines, readinessIndex, labs])
@@ -1971,6 +2572,68 @@ function App() {
   const handleNavigate = (view: View) => {
     setActiveView(view)
     setMobileNavOpen(false)
+  }
+
+  const queueScan = async (machineId: string, profile: Profile) => {
+    try {
+      await mutateApi(`/api/v1/machines/${encodeURIComponent(machineId)}/scan-jobs`, 'POST', {
+        profile_id: profile.profile_id,
+        profile_version: profile.version,
+      })
+      await loadDashboard()
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Could not queue diagnostic scan.')
+      throw cause
+    }
+  }
+
+  const assignProfile = async (labId: string, profile: Profile) => {
+    try {
+      await mutateApi(`/api/v1/labs/${encodeURIComponent(labId)}/profile`, 'PUT', {
+        profile_id: profile.profile_id,
+        version: profile.version,
+      })
+      await loadDashboard()
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Could not assign profile.')
+      throw cause
+    }
+  }
+
+  const revokeCredentials = async (machineId: string) => {
+    await mutateApi(`/api/v1/machines/${encodeURIComponent(machineId)}/credentials/revoke`, 'POST')
+  }
+
+  const decommissionMachine = async (machineId: string) => {
+    await mutateApi(`/api/v1/machines/${encodeURIComponent(machineId)}/decommission`, 'POST')
+    await loadDashboard()
+  }
+
+  const renameLab = async (labId: string, name: string) => {
+    await mutateApi(`/api/v1/labs/${encodeURIComponent(labId)}`, 'PUT', { name })
+    await loadDashboard()
+  }
+
+  const archiveLab = async (labId: string) => {
+    await mutateApi(`/api/v1/labs/${encodeURIComponent(labId)}/archive`, 'POST')
+    await loadDashboard()
+  }
+
+  const cancelScanJob = async (jobId: string) => {
+    await mutateApi(`/api/v1/scan-jobs/${encodeURIComponent(jobId)}/cancel`, 'POST')
+  }
+
+  const queueLabScan = async (labId: string, profile: Profile) => {
+    try {
+      await mutateApi(`/api/v1/labs/${encodeURIComponent(labId)}/scan-jobs`, 'POST', {
+        profile_id: profile.profile_id,
+        profile_version: profile.version,
+      })
+      await loadDashboard()
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Could not queue laboratory scans.')
+      throw cause
+    }
   }
 
   const page = viewTitles[activeView]
@@ -2178,18 +2841,30 @@ function App() {
                 <LaboratoriesPage
                   labs={labs}
                   summaries={labSummaries}
+                  profiles={profiles}
+                  onAssignProfile={assignProfile}
+                  onQueueLabScan={queueLabScan}
+                  onCreated={() => void loadDashboard()}
+                  onRename={renameLab}
+                  onArchive={archiveLab}
                 />
               )}
 
               {activeView === 'machines' && (
                 <MachinesPage
                   machines={machineRows}
+                  profiles={profiles}
                   onSelectMachine={openMachine}
+                  onQueueScan={queueScan}
                 />
               )}
 
               {activeView === 'profiles' && (
-                <ProfilesPage profiles={profiles} />
+                <ProfilesPage profiles={profiles} onCreated={() => void loadDashboard()} />
+              )}
+
+              {activeView === 'enrollment' && (
+                <EnrollmentPage labs={labs} onChanged={() => void loadDashboard()} />
               )}
             </>
           )}
@@ -2218,6 +2893,9 @@ function App() {
             setSelectedRunId(null)
             setRunDetail(null)
           }}
+          onRevokeCredentials={revokeCredentials}
+          onDecommission={decommissionMachine}
+          onCancelScanJob={cancelScanJob}
         />
       )}
     </div>

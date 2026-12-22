@@ -74,7 +74,7 @@ fn run_single_check(check: &CheckDefinition, machine: &MachineInfo) -> CheckResu
                 Ok(version) => {
                     let actual = parse_python_version(&version);
 
-                    let passed = actual.map_or(false, |(major, minor, _)| {
+                    let passed = actual.is_some_and(|(major, minor, _)| {
                         (major, minor) >= (*minimum_major, *minimum_minor)
                     });
 
@@ -435,7 +435,7 @@ fn inspect_disk_space(requested_mount: &str) -> Result<(String, u64), String> {
         if cfg!(windows) {
             let drive = env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
 
-            format!("{}\\", drive.trim_end_matches(|c| c == '\\' || c == '/'))
+            format!("{}\\", drive.trim_end_matches(['\\', '/']))
         } else {
             "/".to_string()
         }

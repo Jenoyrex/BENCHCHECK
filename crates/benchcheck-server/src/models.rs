@@ -1,4 +1,4 @@
-use benchcheck_core::Profile;
+use benchcheck_core::{CheckKind, Profile};
 use serde::{Deserialize, Serialize};
 
 // ==================================================
@@ -10,11 +10,17 @@ pub struct CreateLabRequest {
     pub name: String,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct UpdateLabRequest {
+    pub name: String,
+}
+
 #[derive(Debug, Serialize, sqlx::FromRow)]
 pub struct LabResponse {
     pub lab_id: String,
     pub name: String,
     pub created_at_unix_seconds: i64,
+    pub archived_at_unix_seconds: Option<i64>,
 }
 
 // ==================================================
@@ -42,6 +48,7 @@ pub struct MachineResponse {
     pub total_memory_bytes: i64,
     pub first_seen_unix_seconds: i64,
     pub last_seen_unix_seconds: i64,
+    pub decommissioned_at_unix_seconds: Option<i64>,
 }
 
 // ==================================================
@@ -86,6 +93,35 @@ pub fn validate_profile(profile: &Profile) -> Result<(), &'static str> {
 
         if !ids.insert(&check.id) {
             return Err("Duplicate check ID in profile.");
+        }
+
+        match &check.kind {
+            CheckKind::PythonAvailable | CheckKind::PythonPackageImport { .. } => {}
+            CheckKind::PythonMinimumVersion {
+                minimum_major,
+                minimum_minor,
+            } if *minimum_major > 0 || *minimum_minor > 0 => {}
+            CheckKind::MinimumRamGb { minimum } if (1..=4096).contains(minimum) => {}
+            CheckKind::MinimumLogicalCpus { minimum } if (1..=1024).contains(minimum) => {}
+            CheckKind::MinimumDiskSpaceGb {
+                mount_point,
+                minimum,
+            } if !mount_point.trim().is_empty()
+                && mount_point.len() <= 260
+                && (1..=1_000_000).contains(minimum) => {}
+            CheckKind::JavaCompileAndRun { minimum_major } if (1..=99).contains(minimum_major) => {}
+            CheckKind::TcpConnect {
+                host,
+                port,
+                timeout_seconds,
+            } if !host.trim().is_empty()
+                && host.len() <= 253
+                && !host.chars().any(char::is_whitespace)
+                && *port > 0
+                && (1..=60).contains(timeout_seconds) => {}
+            CheckKind::WindowsServiceRunning { service_name }
+                if !service_name.trim().is_empty() && service_name.len() <= 256 => {}
+            _ => return Err("Profile check has invalid thresholds or parameters."),
         }
     }
 
@@ -137,6 +173,130 @@ pub struct HealthResponse {
 #[derive(Debug, Serialize)]
 pub struct ErrorResponse {
     pub error: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateEnrollmentCodeRequest {
+    pub expires_in_seconds: u32,
+}
+
+#[derive(Debug, Serialize)]
+pub struct EnrollmentCodeCreatedResponse {
+    pub code_id: String,
+    pub code: String,
+    pub created_at_unix_seconds: i64,
+    pub expires_at_unix_seconds: i64,
+    pub message: String,
+}
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct EnrollmentCodeSummary {
+    pub code_id: String,
+    pub created_by: String,
+    pub created_at_unix_seconds: i64,
+    pub expires_at_unix_seconds: i64,
+    pub consumed_at_unix_seconds: Option<i64>,
+    pub revoked_at_unix_seconds: Option<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AgentEnrollmentRequest {
+    pub code: String,
+    pub hostname: String,
+    pub operating_system: String,
+    pub architecture: String,
+    pub logical_cpu_count: u32,
+    pub total_memory_bytes: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AgentEnrollmentCreatedResponse {
+    pub pending_machine_id: String,
+    pub polling_token: String,
+    pub expires_at_unix_seconds: i64,
+}
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct PendingMachineResponse {
+    pub pending_machine_id: String,
+    pub hostname: String,
+    pub operating_system: String,
+    pub architecture: String,
+    pub logical_cpu_count: i64,
+    pub total_memory_bytes: i64,
+    pub status: String,
+    pub requested_at_unix_seconds: i64,
+    pub expires_at_unix_seconds: i64,
+    pub reviewed_at_unix_seconds: Option<i64>,
+    pub reviewed_by: Option<String>,
+    pub assigned_lab_id: Option<String>,
+    pub machine_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ApproveEnrollmentRequest {
+    pub assigned_lab_id: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct EnrollmentDecisionResponse {
+    pub pending_machine_id: String,
+    pub status: String,
+    pub machine_id: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct EnrollmentPollResponse {
+    pub status: String,
+    pub machine_id: Option<String>,
+    pub agent_token: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AssignedProfileResponse {
+    pub profile: Profile,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AssignProfileRequest {
+    pub profile_id: String,
+    pub version: u32,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct QueueScanRequest {
+    pub profile_id: String,
+    pub profile_version: u32,
+}
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct ScanJobSummary {
+    pub job_id: String,
+    pub machine_id: Option<String>,
+    pub profile_id: String,
+    pub profile_version: i64,
+    pub status: String,
+    pub attempt_count: i64,
+    pub max_attempts: i64,
+    pub created_at_unix_seconds: i64,
+    pub lease_expires_at_unix_seconds: Option<i64>,
+    pub completed_at_unix_seconds: Option<i64>,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AgentScanJobResponse {
+    pub job_id: String,
+    pub lease_expires_at_unix_seconds: i64,
+    pub profile: Profile,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AgentHeartbeatRequest {
+    pub agent_version: String,
+    pub capabilities: Vec<String>,
 }
 
 // ==================================================
@@ -211,6 +371,20 @@ mod tests {
         }
     }
 
+    fn valid_profile(check: CheckKind) -> Profile {
+        Profile {
+            id: "course-lab".to_string(),
+            name: "Course Lab".to_string(),
+            version: 1,
+            checks: vec![benchcheck_core::CheckDefinition {
+                id: "requirement-1".to_string(),
+                name: "Requirement 1".to_string(),
+                required: true,
+                kind: check,
+            }],
+        }
+    }
+
     #[test]
     fn trims_lab_name() {
         assert_eq!(
@@ -254,6 +428,31 @@ mod tests {
         let mut machine = valid_machine();
         machine.total_memory_bytes = 0;
         assert!(validate_machine_request(&machine).is_err());
+    }
+
+    #[test]
+    fn rejects_impossible_typed_profile_thresholds() {
+        assert!(validate_profile(&valid_profile(CheckKind::MinimumRamGb { minimum: 0 })).is_err());
+        assert!(
+            validate_profile(&valid_profile(CheckKind::MinimumLogicalCpus { minimum: 0 })).is_err()
+        );
+        assert!(validate_profile(&valid_profile(CheckKind::TcpConnect {
+            host: "lab.example.edu".to_string(),
+            port: 443,
+            timeout_seconds: 0,
+        }))
+        .is_err());
+    }
+
+    #[test]
+    fn accepts_supported_profile_thresholds() {
+        assert!(validate_profile(&valid_profile(CheckKind::MinimumRamGb { minimum: 16 })).is_ok());
+        assert!(validate_profile(&valid_profile(CheckKind::TcpConnect {
+            host: "lab.example.edu".to_string(),
+            port: 443,
+            timeout_seconds: 10,
+        }))
+        .is_ok());
     }
 }
 
@@ -312,6 +511,8 @@ pub struct MachineReadinessResponse {
     pub operating_system: String,
     pub connectivity_status: ConnectivityStatus,
     pub last_agent_seen_unix_seconds: Option<i64>,
+    pub agent_version: Option<String>,
+    pub agent_capabilities: Vec<String>,
     pub readiness: String,
     pub diagnostic_readiness: Option<String>,
     pub latest_run_id: Option<String>,
@@ -343,4 +544,52 @@ pub struct LabReadinessResponse {
     pub offline: i64,
     pub not_yet_connected: i64,
     pub machines: Vec<MachineReadinessResponse>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ReportExportQuery {
+    pub from_unix_seconds: Option<i64>,
+    pub to_unix_seconds: Option<i64>,
+    pub lab_id: Option<String>,
+    pub machine_id: Option<String>,
+    pub profile_id: Option<String>,
+    pub readiness: Option<String>,
+}
+
+#[derive(Debug, sqlx::FromRow)]
+pub struct ReportExportRecord {
+    pub run_id: String,
+    pub machine_id: String,
+    pub hostname: String,
+    pub lab_name: Option<String>,
+    pub profile_id: String,
+    pub profile_version: i64,
+    pub profile_name: Option<String>,
+    pub readiness: String,
+    pub generated_at_unix_seconds: i64,
+    pub received_at_unix_seconds: i64,
+    pub check_id: Option<String>,
+    pub check_name: Option<String>,
+    pub required: Option<i64>,
+    pub status: Option<String>,
+    pub expected: Option<String>,
+    pub observed: Option<String>,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ReportTrendQuery {
+    pub from_unix_seconds: Option<i64>,
+    pub to_unix_seconds: Option<i64>,
+    pub lab_id: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ReportTrendPoint {
+    pub utc_day: String,
+    pub ready: i64,
+    pub needs_attention: i64,
+    pub blocked: i64,
+    pub unknown: i64,
+    pub total_reports: i64,
 }

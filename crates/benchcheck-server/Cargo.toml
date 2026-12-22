@@ -12,7 +12,7 @@ axum = {
 }
 tokio = {
     version = "1.54.1",
-    features = ["macros", "rt-multi-thread", "net"]
+    features = ["macros", "rt-multi-thread", "net", "time", "fs"]
 }
 serde = {
     version = "1",
@@ -30,6 +30,15 @@ uuid = {
 }
 sha2 = "0.11"
 getrandom = "0.4"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+base64 = "0.22"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["server", "service", "tokio", "http1"] }
+tower = { version = "0.5", features = ["util"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
 
 benchcheck-core = {
     path = "../benchcheck-core"

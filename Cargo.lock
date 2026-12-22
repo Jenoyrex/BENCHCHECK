@@ -160,6 +160,7 @@ dependencies = [
  "serde_json",
  "sysinfo",
  "wait-timeout",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -175,14 +176,21 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "base64 0.22.1",
  "benchcheck-core",
  "getrandom 0.4.3",
+ "hyper",
+ "hyper-util",
+ "rustls",
  "serde",
  "serde_json",
  "sha2",
  "sqlx",
  "tokio",
+ "tokio-rustls",
+ "tower",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -1,5 +1,6 @@
 mod collector;
 mod diagnostics;
+mod local_secret;
 mod runner;
 mod subprocess;
 
@@ -31,6 +32,9 @@ struct Cli {
 enum Commands {
     Scan(ScanArgs),
     Upload(UploadArgs),
+    Enroll(EnrollArgs),
+    Run(RunArgs),
+    Status,
 }
 
 #[derive(Args)]
@@ -51,12 +55,29 @@ struct UploadArgs {
     report: PathBuf,
 }
 
+#[derive(Args)]
+struct EnrollArgs {
+    #[arg(long)]
+    server: String,
+}
+
+#[derive(Args)]
+struct RunArgs {
+    #[arg(long, default_value_t = 60)]
+    heartbeat_seconds: u64,
+    #[arg(long, default_value_t = 20)]
+    poll_seconds: u64,
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
         Commands::Scan(args) => run_scan(args)?,
         Commands::Upload(args) => run_upload(args)?,
+        Commands::Enroll(args) => run_enroll(args)?,
+        Commands::Run(args) => run_agent(args)?,
+        Commands::Status => print_status()?,
     }
 
     Ok(())
@@ -210,11 +231,7 @@ fn run_upload(args: UploadArgs) -> Result<()> {
 
     println!("      Credential loaded.");
 
-    let server = args.server.trim().trim_end_matches('/');
-
-    if !(server.starts_with("http://") || server.starts_with("https://")) {
-        bail!("Server address must begin with http:// or https://");
-    }
+    let server = validate_server_url(&args.server)?;
 
     let endpoint = format!("{}/api/v1/agents/reports", server);
 
@@ -237,16 +254,8 @@ fn run_upload(args: UploadArgs) -> Result<()> {
 
     let status = response.status();
 
-    let response_body = response
-        .text()
-        .context("Could not read central server response")?;
-
     if !status.is_success() {
-        bail!(
-            "Server rejected the report (HTTP {}). Response: {}",
-            status,
-            response_body
-        );
+        bail!("Server rejected the report (HTTP {}).", status);
     }
 
     println!();
@@ -254,14 +263,271 @@ fn run_upload(args: UploadArgs) -> Result<()> {
     println!("       REPORT UPLOAD ACCEPTED");
     println!("========================================");
 
-    if !response_body.trim().is_empty() {
-        println!();
-        println!("Central server response:");
-        println!("{}", response_body);
-    }
-
     println!();
 
+    Ok(())
+}
+
+fn validate_server_url(value: &str) -> Result<String> {
+    let url = reqwest::Url::parse(value.trim()).context("Invalid Central URL")?;
+    let host = url.host_str().unwrap_or_default();
+    let loopback = host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback());
+    if url.scheme() != "https" && !(url.scheme() == "http" && loopback) {
+        bail!("Central must use HTTPS outside loopback for Agent traffic");
+    }
+    if url.username() != ""
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        bail!("Central URL must not contain user information, query, or fragment");
+    }
+    Ok(value.trim().trim_end_matches('/').to_string())
+}
+
+fn build_agent_http_client(timeout: Duration) -> Result<reqwest::blocking::Client> {
+    let mut builder = reqwest::blocking::Client::builder()
+        .timeout(timeout)
+        .connect_timeout(Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::none());
+    if let Some(path) = std::env::var_os("BENCHCHECK_CA_CERT_PATH") {
+        let pem =
+            std::fs::read(path).context("Could not read configured Central CA certificate")?;
+        let certificate = reqwest::Certificate::from_pem(&pem)
+            .context("Configured Central CA certificate is invalid")?;
+        builder = builder.add_root_certificate(certificate);
+    }
+    builder.build().context("Could not initialize HTTPS client")
+}
+
+#[cfg(windows)]
+fn read_pairing_code() -> Result<String> {
+    use std::io::{self, Write};
+    use windows_sys::Win32::System::Console::{
+        GetConsoleMode, GetStdHandle, SetConsoleMode, ENABLE_ECHO_INPUT, STD_INPUT_HANDLE,
+    };
+    print!("One-time enrollment code: ");
+    io::stdout().flush()?;
+    let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+    let mut mode = 0;
+    let changed = unsafe { GetConsoleMode(handle, &mut mode) } != 0
+        && unsafe { SetConsoleMode(handle, mode & !ENABLE_ECHO_INPUT) } != 0;
+    let mut code = String::new();
+    let result = io::stdin().read_line(&mut code);
+    if changed {
+        let _ = unsafe { SetConsoleMode(handle, mode) };
+        println!();
+    }
+    result?;
+    Ok(code.trim().to_string())
+}
+
+#[cfg(not(windows))]
+fn read_pairing_code() -> Result<String> {
+    use std::io::{self, Write};
+    print!("One-time enrollment code: ");
+    io::stdout().flush()?;
+    let mut code = String::new();
+    io::stdin().read_line(&mut code)?;
+    Ok(code.trim().to_string())
+}
+
+fn run_enroll(args: EnrollArgs) -> Result<()> {
+    let server = validate_server_url(&args.server)?;
+    let code = read_pairing_code()?;
+    if code.len() != 32 || !code.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        bail!("Enrollment code format is invalid");
+    }
+    let machine = collector::collect_machine_info();
+    let client = build_agent_http_client(Duration::from_secs(15))?;
+    let response = client
+        .post(format!("{server}/api/v1/agents/enroll"))
+        .json(&serde_json::json!({
+            "code": code,
+            "hostname": machine.hostname,
+            "operating_system": machine.operating_system,
+            "architecture": machine.architecture,
+            "logical_cpu_count": machine.logical_cpu_count,
+            "total_memory_bytes": machine.total_memory_bytes,
+        }))
+        .send()
+        .context("Could not reach Central enrollment service")?;
+    if !response.status().is_success() {
+        bail!(
+            "Enrollment request was rejected (HTTP {})",
+            response.status()
+        );
+    }
+    let enrollment: serde_json::Value = response.json().context("Invalid enrollment response")?;
+    let pending_id = enrollment["pending_machine_id"]
+        .as_str()
+        .context("Enrollment response is incomplete")?
+        .to_string();
+    let polling_token = enrollment["polling_token"]
+        .as_str()
+        .context("Enrollment response is incomplete")?
+        .to_string();
+    if polling_token.len() != 64 || !polling_token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        bail!("Enrollment response is invalid");
+    }
+
+    let mut delay = Duration::from_secs(2);
+    let expiry = enrollment["expires_at_unix_seconds"].as_u64().unwrap_or(0);
+    loop {
+        if current_unix_seconds() >= expiry {
+            bail!("Enrollment request expired before approval");
+        }
+        std::thread::sleep(
+            delay
+                + Duration::from_millis(
+                    (SystemTime::now()
+                        .duration_since(UNIX_EPOCH)?
+                        .subsec_millis()
+                        % 500) as u64,
+                ),
+        );
+        match client
+            .get(format!("{server}/api/v1/agents/enrollments/{pending_id}"))
+            .bearer_auth(&polling_token)
+            .send()
+        {
+            Ok(response) if response.status().is_success() => {
+                let poll: serde_json::Value = response.json()?;
+                match poll["status"].as_str().unwrap_or_default() {
+                    "pending" => {}
+                    "approved" => {
+                        let machine_id = poll["machine_id"]
+                            .as_str()
+                            .context("Approval response is incomplete")?;
+                        let token = poll["agent_token"]
+                            .as_str()
+                            .context("Approval response is incomplete")?;
+                        local_secret::save(&local_secret::AgentConfig {
+                            server: server.clone(),
+                            machine_id: machine_id.to_string(),
+                            token: token.to_string(),
+                        })?;
+                        println!("Enrollment approved. Credentials stored with Windows DPAPI.");
+                        return Ok(());
+                    }
+                    _ => bail!("Enrollment was rejected, expired, or revoked"),
+                }
+            }
+            Ok(response) if response.status().is_client_error() => {
+                bail!("Enrollment polling was rejected")
+            }
+            _ => {}
+        }
+        delay = (delay * 2).min(Duration::from_secs(30));
+    }
+}
+
+fn current_unix_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn build_report(profile: &Profile) -> MachineReport {
+    let machine = collector::collect_machine_info();
+    let results = runner::run_checks(profile, &machine);
+    MachineReport {
+        schema_version: REPORT_SCHEMA_VERSION,
+        agent_version: env!("CARGO_PKG_VERSION").to_string(),
+        generated_at_unix_seconds: current_unix_seconds(),
+        profile_id: profile.id.clone(),
+        profile_name: profile.name.clone(),
+        profile_version: profile.version,
+        machine,
+        readiness: calculate_readiness(&results),
+        results,
+    }
+}
+
+fn run_agent(args: RunArgs) -> Result<()> {
+    if !(10..=3600).contains(&args.heartbeat_seconds) || !(5..=3600).contains(&args.poll_seconds) {
+        bail!("Heartbeat and polling intervals must be between 5 seconds and one hour");
+    }
+    let config = local_secret::load()?;
+    let server = validate_server_url(&config.server)?;
+    let client = build_agent_http_client(Duration::from_secs(20))?;
+    let mut last_heartbeat = 0_u64;
+    let mut delay = Duration::from_secs(2);
+    loop {
+        let now = current_unix_seconds();
+        let mut cycle_ok = true;
+        if now.saturating_sub(last_heartbeat) >= args.heartbeat_seconds {
+            let response = client
+                .post(format!("{server}/api/v1/agents/heartbeat"))
+                .bearer_auth(&config.token)
+                .json(&serde_json::json!({
+                    "agent_version": env!("CARGO_PKG_VERSION"),
+                    "capabilities": ["typed-checks-v1", "scheduled-jobs-v1"],
+                }))
+                .send();
+            match response {
+                Ok(response) if response.status().is_success() => last_heartbeat = now,
+                _ => cycle_ok = false,
+            }
+        }
+        if let Ok(response) = client
+            .get(format!("{server}/api/v1/agents/jobs/next"))
+            .bearer_auth(&config.token)
+            .send()
+        {
+            if response.status().is_success()
+                && response.status() != reqwest::StatusCode::NO_CONTENT
+            {
+                let job: serde_json::Value = response.json()?;
+                let job_id = job["job_id"].as_str().context("Scan job is incomplete")?;
+                let profile: Profile = serde_json::from_value(job["profile"].clone())
+                    .context("Scan profile is invalid")?;
+                let report = build_report(&profile);
+                match client
+                    .post(format!("{server}/api/v1/agents/jobs/{job_id}/report"))
+                    .bearer_auth(&config.token)
+                    .json(&report)
+                    .send()
+                {
+                    Ok(response) if response.status().is_success() => {
+                        println!("Diagnostic job completed: {}", job_id);
+                    }
+                    _ => {
+                        let _ = client
+                            .post(format!("{server}/api/v1/agents/jobs/{job_id}/failed"))
+                            .bearer_auth(&config.token)
+                            .send();
+                        cycle_ok = false;
+                    }
+                }
+            }
+        } else {
+            cycle_ok = false;
+        }
+        if cycle_ok {
+            delay = Duration::from_secs(args.poll_seconds);
+        } else {
+            let jitter = (SystemTime::now()
+                .duration_since(UNIX_EPOCH)?
+                .subsec_millis()
+                % 1000) as u64;
+            std::thread::sleep(delay + Duration::from_millis(jitter));
+            delay = (delay * 2).min(Duration::from_secs(300));
+            continue;
+        }
+        std::thread::sleep(delay);
+    }
+}
+
+fn print_status() -> Result<()> {
+    let config = local_secret::load()?;
+    println!("Machine: {}", config.machine_id);
+    println!("Central: {}", config.server);
+    println!("Credential: protected in current Windows user profile");
     Ok(())
 }
 
@@ -280,5 +546,31 @@ fn check_status_label(status: CheckStatus) -> &'static str {
         CheckStatus::Warn => "WARN",
         CheckStatus::Fail => "FAIL",
         CheckStatus::Error => "ERROR",
+    }
+}
+
+#[cfg(test)]
+mod transport_configuration_tests {
+    use super::validate_server_url;
+
+    #[test]
+    fn plaintext_agent_transport_is_limited_to_loopback() {
+        assert!(validate_server_url("http://127.0.0.1:8081").is_ok());
+        assert!(validate_server_url("http://localhost:8081").is_ok());
+        assert!(validate_server_url("http://192.168.1.20:8081").is_err());
+    }
+
+    #[test]
+    fn https_agent_transport_accepts_a_dns_name() {
+        assert_eq!(
+            validate_server_url("https://benchcheck-central.college.example:8081").unwrap(),
+            "https://benchcheck-central.college.example:8081"
+        );
+    }
+
+    #[test]
+    fn server_url_rejects_credentials_and_query_string() {
+        assert!(validate_server_url("https://user@central.example:8081").is_err());
+        assert!(validate_server_url("https://central.example:8081/?token=hidden").is_err());
     }
 }

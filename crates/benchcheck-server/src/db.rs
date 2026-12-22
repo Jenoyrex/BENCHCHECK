@@ -1,3 +1,4 @@
+use anyhow::Context;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -25,6 +26,10 @@ const APPLICATION_OBJECTS: &[(&str, &str)] = &[
 // --------------------------------------------------
 
 pub async fn connect_and_initialize(database_path: &Path) -> anyhow::Result<SqlitePool> {
+    let had_data_file = database_path
+        .metadata()
+        .map(|metadata| metadata.len() > 0)
+        .unwrap_or(false);
     // Ensure the database directory exists.
     if let Some(parent) = database_path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -42,8 +47,40 @@ pub async fn connect_and_initialize(database_path: &Path) -> anyhow::Result<Sqli
 
     // The previous initializer left no migration history. Validate any such
     // existing application schema before the idempotent baseline migration.
-    if !initial_migration_succeeded(&pool).await? && has_application_schema(&pool).await? {
+    let has_history = initial_migration_succeeded(&pool).await?;
+    let has_schema = has_application_schema(&pool).await?;
+    if !has_history && has_schema {
         validate_legacy_schema(&pool).await?;
+    }
+
+    let target_version = MIGRATOR
+        .iter()
+        .map(|migration| migration.version)
+        .max()
+        .unwrap_or_default();
+    if had_data_file && has_schema {
+        let current_version: i64 = if has_history {
+            sqlx::query_scalar(
+                "SELECT COALESCE(MAX(version), 0) FROM _sqlx_migrations WHERE success = 1",
+            )
+            .fetch_one(&pool)
+            .await?
+        } else {
+            0
+        };
+        if current_version < target_version {
+            let backup_path =
+                crate::db_lifecycle::automatic_pre_migration_path(database_path, target_version)?;
+            crate::db_lifecycle::backup_database(database_path, &backup_path)
+                .await
+                .context(
+                    "Required pre-migration database backup could not be created and verified",
+                )?;
+            println!(
+                "[database] Verified pre-migration backup: {}",
+                backup_path.display()
+            );
+        }
     }
 
     MIGRATOR.run(&pool).await?;
@@ -212,6 +249,22 @@ mod tests {
         }
 
         async fn remove(self) {
+            let Some(name) = self
+                .path
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+            else {
+                let _ = std::fs::remove_file(self.path);
+                return;
+            };
+            let prefix = format!("{name}.pre-migration-");
+            if let Ok(entries) = std::fs::read_dir(self.path.parent().unwrap()) {
+                for entry in entries.flatten() {
+                    if entry.file_name().to_string_lossy().starts_with(&prefix) {
+                        let _ = std::fs::remove_file(entry.path());
+                    }
+                }
+            }
             let _ = std::fs::remove_file(self.path);
         }
     }
@@ -249,6 +302,47 @@ mod tests {
         .unwrap()
     }
 
+    async fn insert_test_enrollment_code(pool: &SqlitePool, code_id: &str, hash: Vec<u8>) {
+        sqlx::query(
+            "INSERT INTO enrollment_codes (code_id, code_hash, created_by, created_at_unix_seconds, expires_at_unix_seconds) VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(code_id)
+        .bind(hash)
+        .bind("administrator")
+        .bind(100_i64)
+        .bind(200_i64)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn insert_test_pending_machine(
+        pool: &SqlitePool,
+        id: &str,
+        code_id: &str,
+        request_hash: Vec<u8>,
+        status: &str,
+        requested_at: i64,
+        expires_at: i64,
+    ) -> sqlx::Result<sqlx::sqlite::SqliteQueryResult> {
+        sqlx::query(
+            "INSERT INTO pending_machines (pending_machine_id, enrollment_code_id, request_token_hash, hostname, operating_system, architecture, logical_cpu_count, total_memory_bytes, status, requested_at_unix_seconds, expires_at_unix_seconds) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id)
+        .bind(code_id)
+        .bind(request_hash)
+        .bind("LAB-PC")
+        .bind("windows")
+        .bind("x86_64")
+        .bind(8_i64)
+        .bind(16_i64 * 1024 * 1024 * 1024)
+        .bind(status)
+        .bind(requested_at)
+        .bind(expires_at)
+        .execute(pool)
+        .await
+    }
+
     #[tokio::test]
     async fn fresh_database_runs_and_records_initial_migration() {
         let database = TestDatabase::new();
@@ -262,6 +356,10 @@ mod tests {
             "check_results",
             "agent_credentials",
             "audit_events",
+            "enrollment_codes",
+            "pending_machines",
+            "lab_profiles",
+            "scan_jobs",
             "_sqlx_migrations",
         ] {
             let exists: i64 = sqlx::query_scalar(
@@ -273,7 +371,35 @@ mod tests {
             .unwrap();
             assert_eq!(exists, 1, "missing table {table}");
         }
-        assert_eq!(migration_count(&pool).await, 2);
+        for index in [
+            "idx_enrollment_codes_expiration",
+            "idx_pending_machines_status_requested",
+            "idx_pending_machines_expiration",
+            "idx_pending_machines_assigned_lab",
+        ] {
+            let exists: i64 = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?)",
+            )
+            .bind(index)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(exists, 1, "missing index {index}");
+        }
+        assert_eq!(migration_count(&pool).await, 8);
+        for version in 1_i64..=6 {
+            let migration_count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM _sqlx_migrations WHERE version = ? AND success = 1",
+            )
+            .bind(version)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                migration_count, 1,
+                "migration {version} must be recorded once"
+            );
+        }
 
         pool.close().await;
         database.remove().await;
@@ -302,7 +428,221 @@ mod tests {
 
         assert_eq!(name, "Existing Lab");
         assert_eq!(created_at, 123);
-        assert_eq!(migration_count(&pool).await, 2);
+        assert_eq!(migration_count(&pool).await, 8);
+        let enrollment_indexes: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_enrollment_%' OR type = 'index' AND name LIKE 'idx_pending_machines_%'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(enrollment_indexes, 4);
+
+        pool.close().await;
+        database.remove().await;
+    }
+
+    #[tokio::test]
+    async fn enrollment_secret_hashes_require_exactly_32_bytes() {
+        let database = TestDatabase::new();
+        let pool = connect_and_initialize(&database.path).await.unwrap();
+
+        let invalid_code_hash = sqlx::query(
+            "INSERT INTO enrollment_codes (code_id, code_hash, created_by, created_at_unix_seconds, expires_at_unix_seconds) VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind("short-code-hash")
+        .bind(vec![1_u8; 31])
+        .bind("admin")
+        .bind(100_i64)
+        .bind(200_i64)
+        .execute(&pool)
+        .await;
+        assert!(invalid_code_hash.is_err());
+        let text_code_hash = sqlx::query(
+            "INSERT INTO enrollment_codes (code_id, code_hash, created_by, created_at_unix_seconds, expires_at_unix_seconds) VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind("text-code-hash")
+        .bind("x".repeat(32))
+        .bind("admin")
+        .bind(100_i64)
+        .bind(200_i64)
+        .execute(&pool)
+        .await;
+        assert!(text_code_hash.is_err());
+        insert_test_enrollment_code(&pool, "code", vec![2_u8; 32]).await;
+
+        assert!(insert_test_pending_machine(
+            &pool,
+            "pending-short-token",
+            "code",
+            vec![3_u8; 31],
+            "pending",
+            110,
+            190,
+        )
+        .await
+        .is_err());
+        let text_polling_hash = sqlx::query(
+            "INSERT INTO pending_machines (pending_machine_id, enrollment_code_id, request_token_hash, hostname, operating_system, architecture, logical_cpu_count, total_memory_bytes, status, requested_at_unix_seconds, expires_at_unix_seconds) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind("pending-text-token")
+        .bind("code")
+        .bind("x".repeat(32))
+        .bind("LAB-PC")
+        .bind("windows")
+        .bind("x86_64")
+        .bind(8_i64)
+        .bind(16_i64 * 1024 * 1024 * 1024)
+        .bind("pending")
+        .bind(110_i64)
+        .bind(190_i64)
+        .execute(&pool)
+        .await;
+        assert!(text_polling_hash.is_err());
+        insert_test_pending_machine(
+            &pool,
+            "pending-valid",
+            "code",
+            vec![4_u8; 32],
+            "pending",
+            110,
+            190,
+        )
+        .await
+        .unwrap();
+        assert!(insert_test_pending_machine(
+            &pool,
+            "pending-reuse-code",
+            "code",
+            vec![9_u8; 32],
+            "pending",
+            110,
+            190,
+        )
+        .await
+        .is_err());
+
+        pool.close().await;
+        database.remove().await;
+    }
+
+    #[tokio::test]
+    async fn enrollment_status_and_timestamp_constraints_are_enforced() {
+        let database = TestDatabase::new();
+        let pool = connect_and_initialize(&database.path).await.unwrap();
+        insert_test_enrollment_code(&pool, "code", vec![5_u8; 32]).await;
+
+        for (id, status, requested, expires) in [
+            ("invalid-status", "waiting", 110, 190),
+            ("invalid-time", "pending", 190, 190),
+            ("expired-order", "pending", 200, 190),
+        ] {
+            assert!(insert_test_pending_machine(
+                &pool,
+                id,
+                "code",
+                vec![id.len() as u8; 32],
+                status,
+                requested,
+                expires,
+            )
+            .await
+            .is_err());
+        }
+
+        insert_test_pending_machine(
+            &pool,
+            "valid-pending",
+            "code",
+            vec![6_u8; 32],
+            "pending",
+            110,
+            190,
+        )
+        .await
+        .unwrap();
+        assert!(sqlx::query(
+            "UPDATE pending_machines SET last_polled_at_unix_seconds = 109 WHERE pending_machine_id = 'valid-pending'",
+        )
+        .execute(&pool)
+        .await
+        .is_err());
+        assert!(sqlx::query(
+            "UPDATE enrollment_codes SET expires_at_unix_seconds = created_at_unix_seconds WHERE code_id = 'code'",
+        )
+        .execute(&pool)
+        .await
+        .is_err());
+        assert!(sqlx::query(
+            "UPDATE pending_machines SET logical_cpu_count = 0 WHERE pending_machine_id = 'valid-pending'",
+        )
+        .execute(&pool)
+        .await
+        .is_err());
+        assert!(sqlx::query(
+            "UPDATE pending_machines SET total_memory_bytes = 0 WHERE pending_machine_id = 'valid-pending'",
+        )
+        .execute(&pool)
+        .await
+        .is_err());
+
+        pool.close().await;
+        database.remove().await;
+    }
+
+    #[tokio::test]
+    async fn enrollment_foreign_keys_preserve_history_when_lab_or_machine_is_deleted() {
+        let database = TestDatabase::new();
+        let pool = connect_and_initialize(&database.path).await.unwrap();
+        sqlx::query(
+            "INSERT INTO labs (lab_id, name, created_at_unix_seconds) VALUES ('lab', 'Lab', 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO machines (machine_id, lab_id, hostname, operating_system, architecture, logical_cpu_count, total_memory_bytes, first_seen_unix_seconds, last_seen_unix_seconds) VALUES ('machine', 'lab', 'PC', 'windows', 'x86_64', 4, 1024, 1, 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        insert_test_enrollment_code(&pool, "code", vec![7_u8; 32]).await;
+        insert_test_pending_machine(
+            &pool,
+            "pending",
+            "code",
+            vec![8_u8; 32],
+            "approved",
+            110,
+            190,
+        )
+        .await
+        .unwrap();
+        sqlx::query("UPDATE pending_machines SET assigned_lab_id = 'lab', machine_id = 'machine' WHERE pending_machine_id = 'pending'")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        sqlx::query("DELETE FROM machines WHERE machine_id = 'machine'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM labs WHERE lab_id = 'lab'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (lab_id, machine_id): (Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT assigned_lab_id, machine_id FROM pending_machines WHERE pending_machine_id = 'pending'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!((lab_id, machine_id), (None, None));
+        assert!(
+            sqlx::query("DELETE FROM enrollment_codes WHERE code_id = 'code'")
+                .execute(&pool)
+                .await
+                .is_err()
+        );
 
         pool.close().await;
         database.remove().await;
@@ -426,7 +766,7 @@ mod tests {
                 .unwrap();
 
         assert_eq!(preserved, 456);
-        assert_eq!(migration_count(&pool).await, 2);
+        assert_eq!(migration_count(&pool).await, 8);
         let agent_seen: Option<i64> = sqlx::query_scalar(
             "SELECT last_agent_seen_unix_seconds FROM machines WHERE machine_id = ?",
         )
@@ -500,6 +840,10 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
+        sqlx::raw_sql(include_str!("../migrations/0002_machine_connectivity.sql"))
+            .execute(&pool)
+            .await
+            .unwrap();
         sqlx::raw_sql(
             r#"CREATE TABLE _sqlx_migrations (
                 version BIGINT PRIMARY KEY,
@@ -513,21 +857,19 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        let migration = MIGRATOR
-            .iter()
-            .find(|migration| migration.version == 1)
+        for migration in MIGRATOR.iter().filter(|migration| migration.version <= 2) {
+            sqlx::query(
+                "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) VALUES (?, ?, ?, ?, ?)",
+            )
+            .bind(migration.version)
+            .bind(migration.description.as_ref())
+            .bind(true)
+            .bind(migration.checksum.as_ref())
+            .bind(1_i64)
+            .execute(&pool)
+            .await
             .unwrap();
-        sqlx::query(
-            "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) VALUES (?, ?, ?, ?, ?)",
-        )
-        .bind(migration.version)
-        .bind(migration.description.as_ref())
-        .bind(true)
-        .bind(migration.checksum.as_ref())
-        .bind(1_i64)
-        .execute(&pool)
-        .await
-        .unwrap();
+        }
         pool.close().await;
 
         let pool = connect_and_initialize(&database.path).await.unwrap();
@@ -554,7 +896,44 @@ mod tests {
         assert_eq!(machine_id, "migrated-machine");
         assert_eq!(credential_id, "preserved-credential");
         assert_eq!(column_exists, 1);
-        assert_eq!(migration_count(&pool).await, 2);
+        assert_eq!(migration_count(&pool).await, 8);
+
+        let prefix = format!(
+            "{}.pre-migration-8-",
+            database.path.file_name().unwrap().to_string_lossy()
+        );
+        let backup = std::fs::read_dir(database.path.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| {
+                path.file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with(&prefix))
+            })
+            .expect("automatic pre-migration backup should be present");
+        crate::db_lifecycle::verify_database(&backup).await.unwrap();
+        let backup_options = SqliteConnectOptions::new()
+            .filename(&backup)
+            .read_only(true)
+            .create_if_missing(false);
+        let backup_pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(backup_options)
+            .await
+            .unwrap();
+        let backup_machine: String = sqlx::query_scalar(
+            "SELECT machine_id FROM machines WHERE machine_id = 'migrated-machine'",
+        )
+        .fetch_one(&backup_pool)
+        .await
+        .unwrap();
+        let backup_version: i64 = sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations")
+            .fetch_one(&backup_pool)
+            .await
+            .unwrap();
+        assert_eq!(backup_machine, "migrated-machine");
+        assert_eq!(backup_version, 2);
+        backup_pool.close().await;
 
         pool.close().await;
         database.remove().await;
